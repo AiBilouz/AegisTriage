@@ -164,9 +164,11 @@ pub const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
 pub const TRUST_E_NOSIGNATURE: i32 = -2146762496; // 0x800B0100
 pub const TRUST_E_EXPLICIT_DISTRUST: i32 = -2146762479;
 pub const TRUST_E_SUBJECT_NOT_TRUSTED: i32 = -2146762748;
-pub const CRYPT_E_SECURITY_SETTINGS: i32 = -2146869247;
+pub const TRUST_E_BAD_DIGEST: i32 = 0x8009_6010_u32 as i32; // contents changed after signing
+pub const CRYPT_E_SECURITY_SETTINGS: i32 = 0x8009_2026_u32 as i32;
 
 pub const CERT_QUERY_OBJECT_FILE: u32 = 1;
+pub const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8; // stand-alone, as in .cat files
 pub const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
 pub const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
 pub const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
@@ -378,6 +380,11 @@ pub struct MEMORY_BASIC_INFORMATION {
 }
 
 #[repr(C)]
+pub struct LOCALGROUP_MEMBERS_INFO_3 {
+    pub lgrmi3_domainandname: *mut u16,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct FILETIME {
     pub dwLowDateTime: u32,
@@ -518,6 +525,7 @@ impl RectF {
 
 #[link(name = "kernel32")]
 extern "system" {
+    pub fn AttachConsole(dwProcessId: u32) -> BOOL;
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HMODULE;
     pub fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
     pub fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *const c_void;
@@ -656,10 +664,6 @@ extern "system" {
         phMsg: *mut HANDLE,
         ppvContext: *mut *const c_void,
     ) -> BOOL;
-    pub fn CertEnumCertificatesInStore(
-        hCertStore: HANDLE,
-        pPrevCertContext: *const c_void,
-    ) -> *const c_void;
     pub fn CertGetNameStringW(
         pCertContext: *const c_void,
         dwType: u32,
@@ -670,6 +674,19 @@ extern "system" {
     ) -> u32;
     pub fn CertCloseStore(hCertStore: HANDLE, dwFlags: u32) -> BOOL;
     pub fn CryptMsgClose(hCryptMsg: HANDLE) -> BOOL;
+    pub fn CryptMsgGetParam(
+        hCryptMsg: HANDLE,
+        dwParamType: u32,
+        dwIndex: u32,
+        pvData: *mut c_void,
+        pcbData: *mut u32,
+    ) -> BOOL;
+    pub fn CertGetSubjectCertificateFromStore(
+        hCertStore: HANDLE,
+        dwCertEncodingType: u32,
+        pCertId: *const c_void,
+    ) -> *const c_void;
+    pub fn CertFreeCertificateContext(pCertContext: *const c_void) -> BOOL;
 }
 
 #[link(name = "bcrypt")]
@@ -717,6 +734,21 @@ extern "system" {
     ) -> u32;
 }
 
+#[link(name = "netapi32")]
+extern "system" {
+    pub fn NetLocalGroupGetMembers(
+        servername: *const u16,
+        localgroupname: *const u16,
+        level: u32,
+        bufptr: *mut *mut u8,
+        prefmaxlen: u32,
+        entriesread: *mut u32,
+        totalentries: *mut u32,
+        resumehandle: *mut usize,
+    ) -> u32;
+    pub fn NetApiBufferFree(Buffer: *mut c_void) -> u32;
+}
+
 #[link(name = "user32")]
 extern "system" {
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -738,6 +770,8 @@ extern "system" {
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
     pub fn PostQuitMessage(nExitCode: i32);
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
@@ -1096,7 +1130,14 @@ pub fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<Str
     }
 }
 
-pub fn reg_enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
+/// All values of a key as `(name, type, data)`.
+///
+/// Buffers grow to whatever Windows asks for: skipping oversized values would hide exactly the
+/// kind of entry this tool looks for, such as a long encoded command.
+pub fn reg_enum_values(root: HKEY, subkey: &str) -> Vec<(String, u32, Vec<u8>)> {
+    const ERROR_MORE_DATA: i32 = 234;
+    const MAX_NAME: usize = 16_384; // documented limit for value names, plus the terminator
+
     let mut out = Vec::new();
     let sk = to_wide(subkey);
     let mut hk: HKEY = null_mut();
@@ -1105,7 +1146,7 @@ pub fn reg_enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)>
             return out;
         }
         let mut idx = 0u32;
-        let mut name_buf = [0u16; 260];
+        let mut name_buf = vec![0u16; MAX_NAME];
         let mut data_buf = vec![0u8; 4096];
         loop {
             let mut nlen = name_buf.len() as u32;
@@ -1121,25 +1162,31 @@ pub fn reg_enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)>
                 data_buf.as_mut_ptr(),
                 &mut dlen,
             );
-            if rc == ERROR_NO_MORE_ITEMS {
+            if rc as i32 == ERROR_MORE_DATA && dlen as usize > data_buf.len() {
+                data_buf.resize(dlen as usize, 0);
+                continue; // same index again, now with room
+            }
+            if rc != ERROR_SUCCESS {
                 break;
             }
             idx += 1;
-            if rc == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
-                if let Some(val) = decode_reg_wide_value(&data_buf[..dlen as usize], typ) {
-                    if !val.trim().is_empty() {
-                        out.push((name, val));
-                    }
-                }
-            }
-            if idx > 2048 {
-                break;
-            }
+            out.push((
+                String::from_utf16_lossy(&name_buf[..nlen as usize]),
+                typ,
+                data_buf[..dlen as usize].to_vec(),
+            ));
         }
         RegCloseKey(hk);
     }
     out
+}
+
+pub fn reg_enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
+    reg_enum_values(root, subkey)
+        .into_iter()
+        .filter_map(|(name, typ, data)| Some((name, decode_reg_wide_value(&data, typ)?)))
+        .filter(|(_, value)| !value.trim().is_empty())
+        .collect()
 }
 
 pub fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
@@ -1246,7 +1293,7 @@ pub fn paste_from_clipboard(hwnd: HWND) -> Option<String> {
         let ptr = GlobalLock(h) as *const u16;
         let out = if !ptr.is_null() {
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 256 {
+            while len < 256 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
@@ -1443,6 +1490,59 @@ pub fn browse_for_folder(hwnd: HWND, title: &str) -> Option<String> {
         }
         None
     }
+}
+
+/// Enumerates members of a local Windows group (e.g. `"Administrators"`) as `"DOMAIN\\Name"`.
+pub fn enum_local_group_members(group_name: &str) -> Vec<String> {
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+    const ERROR_MORE_DATA: u32 = 234;
+    let group_w = to_wide(group_name);
+    let mut out = Vec::new();
+    let mut resume: usize = 0;
+
+    unsafe {
+        loop {
+            let mut buf: *mut u8 = null_mut();
+            let mut read = 0u32;
+            let mut total = 0u32;
+            let rc = NetLocalGroupGetMembers(
+                null(),
+                group_w.as_ptr(),
+                3,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut read,
+                &mut total,
+                &mut resume,
+            );
+            if (rc == NO_ERROR || rc == ERROR_MORE_DATA) && !buf.is_null() {
+                let rows = std::slice::from_raw_parts(
+                    buf as *const LOCALGROUP_MEMBERS_INFO_3,
+                    read as usize,
+                );
+                for row in rows {
+                    if !row.lgrmi3_domainandname.is_null() {
+                        let mut len = 0usize;
+                        while len < 512 && *row.lgrmi3_domainandname.add(len) != 0 {
+                            len += 1;
+                        }
+                        let s = String::from_utf16_lossy(std::slice::from_raw_parts(
+                            row.lgrmi3_domainandname,
+                            len,
+                        ));
+                        if !s.is_empty() {
+                            out.push(s);
+                        }
+                    }
+                }
+                NetApiBufferFree(buf as *mut c_void);
+            }
+            if rc != ERROR_MORE_DATA {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn extract_dropped_path(hdrop: HDROP) -> Option<String> {

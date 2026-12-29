@@ -2,11 +2,14 @@
 
 mod app;
 mod artifacts;
+mod cmdline;
 mod crypto;
+mod diff;
 mod evtlog;
 mod gfx;
 mod memhunt;
 mod pe;
+mod redact;
 mod rules;
 mod theme;
 mod triage;
@@ -17,7 +20,7 @@ use std::ptr::{null, null_mut};
 use app::{wnd_proc, LaunchConfig, ViewTab};
 use gfx::GdiPlusGuard;
 use win32::{
-    enable_per_monitor_dpi, get_system_dpi, to_wide, CoInitializeEx, CoUninitialize,
+    enable_per_monitor_dpi, get_system_dpi, to_wide, AttachConsole, CoInitializeEx, CoUninitialize,
     CreateWindowExW, DispatchMessageW, GetMessageW, GetModuleHandleW, GetSystemMetrics,
     LoadCursorW, LoadIconW, RegisterClassExW, ShowWindow, TranslateMessage, UpdateWindow,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
@@ -25,14 +28,18 @@ use win32::{
     WS_VISIBLE,
 };
 
+const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
 struct CliArgs {
     launch: LaunchConfig,
     headless_export: Option<String>,
+    diff_baseline: Option<String>,
 }
 
 fn parse_args() -> CliArgs {
     let mut cfg = LaunchConfig::default();
     let mut headless_export = None;
+    let mut diff_baseline = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -60,6 +67,11 @@ fn parse_args() -> CliArgs {
                     headless_export = Some(val);
                 }
             }
+            "--diff" => {
+                if let Some(val) = args.next() {
+                    diff_baseline = Some(val);
+                }
+            }
             "--screenshot" => {
                 if let Some(val) = args.next() {
                     cfg.screenshot_path = Some(val);
@@ -74,19 +86,60 @@ fn parse_args() -> CliArgs {
     CliArgs {
         launch: cfg,
         headless_export,
+        diff_baseline,
     }
 }
 
 fn main() {
     let cli = parse_args();
 
-    // Headless SOC / DFIR automation mode
+    // Baseline diff mode: compare live host triage against a saved golden JSON snapshot
+    if let Some(base_path) = cli.diff_baseline {
+        let out_path = cli
+            .headless_export
+            .unwrap_or_else(|| String::from("aegistriage_diff.json"));
+        let base_json = match std::fs::read_to_string(&base_path) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+                eprintln!("AegisTriage: cannot read baseline {}: {}", base_path, e);
+                std::process::exit(1);
+            }
+        };
+        let mut rep = triage::run_full_triage();
+        if cli.launch.redact {
+            rep.redact_pii();
+        }
+        let delta = match diff::BaselineDiff::compute(&base_path, &base_json, &rep) {
+            Ok(d) => d,
+            Err(e) => {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+                eprintln!("AegisTriage: invalid baseline {}: {}", base_path, e);
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = delta.export(&out_path) {
+            unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
+            eprintln!("AegisTriage: cannot write {}: {}", out_path, e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // No window: write the report and exit. The exit code says whether that worked.
     if let Some(out_path) = cli.headless_export {
         let mut rep = triage::run_full_triage();
         if cli.launch.redact {
             rep.redact_pii();
         }
-        let _ = rep.export_report(&out_path);
+        if let Err(e) = rep.export_report(&out_path) {
+            // A GUI program starts without a console; borrow the caller's to say what went wrong
+            unsafe {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            eprintln!("AegisTriage: cannot write {}: {}", out_path, e);
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -105,7 +158,7 @@ fn main() {
 
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let class_name = to_wide("AegisTriageMainWindowClass");
-    let title = to_wide("AegisTriage v2.0 — Elite Windows DFIR & White-Hat Workstation");
+    let title = to_wide("AegisTriage");
 
     let app_icon = unsafe { LoadIconW(hinstance, 1 as *const u16) };
     let wc = WNDCLASSEXW {
@@ -156,7 +209,6 @@ fn main() {
 
     if hwnd.is_null() {
         unsafe {
-            let _ = Box::from_raw(cfg_ptr as *mut LaunchConfig);
             CoUninitialize();
         }
         return;
@@ -180,10 +232,10 @@ mod tests {
     use super::*;
     use artifacts::classify_suspicious_pipe;
     use crypto::{md5_bytes, sha256_bytes, shannon_entropy, verify_authenticode, TrustStatus};
-    use evtlog::analyze_event_xml;
+    use evtlog::{analyze_event_xml, decode_xml_entities};
     use pe::{analyze_pe_file, classify_sensitive_api};
     use rules::{detect_embedded_pe_offset, match_rules_on_bytes};
-    use triage::{resolve_executable_path, run_full_triage, Severity};
+    use triage::{run_full_triage, Severity};
 
     #[test]
     fn test_cng_sha256_and_md5_nist_vectors() {
@@ -227,6 +279,19 @@ mod tests {
         assert_eq!(pe.arch, "x64 (AMD64)");
         assert!(pe.has_aslr && pe.has_dep);
         assert_eq!(pe.sha256.len(), 64);
+        assert_eq!(pe.imphash.len(), 32);
+        assert!(!pe.compile_utc.is_empty());
+    }
+
+    #[test]
+    fn test_suspicious_parent_child_lineage() {
+        let hit = triage::detect_suspicious_lineage("WINWORD.EXE", "powershell.exe").unwrap();
+        assert_eq!(hit.0, Severity::Critical);
+        assert_eq!(hit.1, "T1566.001");
+        let web = triage::detect_suspicious_lineage("w3wp.exe", "cmd.exe").unwrap();
+        assert_eq!(web.0, Severity::Critical);
+        assert_eq!(web.1, "T1505.003");
+        assert!(triage::detect_suspicious_lineage("explorer.exe", "cmd.exe").is_none());
     }
 
     #[test]
@@ -235,6 +300,8 @@ mod tests {
         let a = analyze_event_xml("Security", xml_clear).expect("1102 alert");
         assert_eq!(a.severity, Severity::Critical);
         assert_eq!(a.mitre, "T1070.001");
+
+        assert_eq!(decode_xml_entities("a &amp;quot; &lt;b&gt; &#x41;&#66; &bogus; &"), "a &quot; <b> AB &bogus; &");
 
         let xml_ps = "<Event><System><EventID>4104</EventID><TimeCreated SystemTime='2026-12-29T15:01:00.000Z'/></System><EventData><Data Name='ScriptBlockText'>[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils')</Data></EventData></Event>";
         let a2 = analyze_event_xml("PowerShell", xml_ps).expect("4104 alert");
@@ -268,20 +335,12 @@ mod tests {
     }
 
     #[test]
-    fn test_path_resolution_and_sensitive_apis() {
-        assert_eq!(
-            resolve_executable_path("\"C:\\Program Files\\App\\svc.exe\" --run"),
-            r"C:\Program Files\App\svc.exe"
-        );
-        assert_eq!(
-            resolve_executable_path(r"\SystemRoot\System32\drivers\foo.sys"),
-            r"C:\Windows\System32\drivers\foo.sys"
-        );
+    fn test_sensitive_apis() {
         assert_eq!(classify_sensitive_api("VirtualAllocEx"), Some(("Process Injection", "HIGH")));
     }
 
     #[test]
-    fn test_live_elite_dfir_triage_end_to_end() {
+    fn test_live_triage_end_to_end() {
         let rep = run_full_triage();
         assert_eq!(rep.posture_checks.len(), 12);
         assert!(rep.posture_score <= 100);

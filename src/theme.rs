@@ -1,4 +1,4 @@
-/// Matte Forensic Carbon & Clinical Signal Teal DFIR palette + DPI helpers.
+//! Colour palette and DPI helpers.
 
 pub const BG_BASE: u32 = 0xFF111418;        // Matte forensic carbon canvas
 pub const BG_CHROME: u32 = 0xFF0C0F12;      // Top command bar & status bar

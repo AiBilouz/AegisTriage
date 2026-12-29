@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use crate::crypto::{verify_authenticode, SignatureInfo, TrustStatus};
-use crate::triage::Severity;
+use crate::triage::{is_user_writable_path, Severity};
 use crate::win32::{
     CloseHandle, CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, OpenProcess,
     Process32FirstW, Process32NextW, QueryFullProcessImageNameW, VirtualQueryEx,
     INVALID_HANDLE_VALUE, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, MODULEENTRY32W,
-    PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
     PROCESSENTRY32W, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, TH32CS_SNAPMODULE,
     TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
@@ -30,19 +30,21 @@ pub struct MemoryFinding {
 /// Scans accessible live processes for:
 /// 1) Private RWX (`MEM_PRIVATE` + `PAGE_EXECUTE_READWRITE`) memory regions (shellcode / reflective loaders, T1055)
 /// 2) Loaded DLLs in user-writable directories or unsigned DLLs inside signed host processes (DLL Sideloading, T1574.002)
+///
+/// Also returns how many processes Windows would not let us open.
 pub fn hunt_memory_and_modules(
     sig_cache: &mut HashMap<String, (SignatureInfo, String)>,
-) -> Vec<MemoryFinding> {
+) -> (Vec<MemoryFinding>, usize) {
     let mut findings = Vec::with_capacity(64);
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-        return findings;
+        return (findings, 0);
     }
 
     let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut path_buf = [0u16; 512];
-    let mut inspected_procs = 0usize;
+    let mut denied = 0usize;
 
     unsafe {
         if Process32FirstW(snap, &mut pe) != 0 {
@@ -52,8 +54,9 @@ pub fn hunt_memory_and_modules(
                     let nlen = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
                     let proc_name = String::from_utf16_lossy(&pe.szExeFile[..nlen]);
                     let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
-                    if !h.is_null() {
-                        inspected_procs += 1;
+                    if h.is_null() {
+                        denied += 1;
+                    } else {
                         let mut plen = path_buf.len() as u32;
                         let proc_exe = if QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) != 0 && plen > 0 {
                             String::from_utf16_lossy(&path_buf[..plen as usize])
@@ -65,8 +68,9 @@ pub fn hunt_memory_and_modules(
                         let proc_signed = check_sig_cached(&proc_exe, sig_cache) == TrustStatus::Verified;
                         let jit_mod = scan_process_modules(pid, &proc_name, proc_signed, sig_cache, &mut findings);
                         let jit_reason = jit_mod.or_else(|| {
-                            if is_known_jit_process(&proc_name, &proc_exe) {
-                                Some("known JIT runtime".into())
+                            // A file name proves nothing on its own, a signature does
+                            if proc_signed && is_known_jit_process(&proc_name, &proc_exe) {
+                                Some(proc_name.clone())
                             } else {
                                 None
                             }
@@ -76,9 +80,6 @@ pub fn hunt_memory_and_modules(
                         scan_process_memory(h, pid, &proc_name, &proc_exe, jit_reason.as_deref(), &mut findings);
 
                         CloseHandle(h);
-                        if inspected_procs >= 90 || findings.len() >= 180 {
-                            break;
-                        }
                     }
                 }
                 if Process32NextW(snap, &mut pe) == 0 {
@@ -95,7 +96,7 @@ pub fn hunt_memory_and_modules(
             .then_with(|| b.region_size.cmp(&a.region_size))
             .then_with(|| a.process_name.cmp(&b.process_name))
     });
-    findings
+    (findings, denied)
 }
 
 unsafe fn scan_process_memory(
@@ -114,7 +115,7 @@ unsafe fn scan_process_memory(
     let mut first_rwx_addr = 0u64;
     let mut regions_walked = 0usize;
 
-    while regions_walked < 4096 {
+    while regions_walked < 1_000_000 {
         regions_walked += 1;
         let ret = VirtualQueryEx(h_proc, addr as *const c_void, &mut mbi, mbi_len);
         if ret == 0 || mbi.RegionSize == 0 {
@@ -146,7 +147,7 @@ unsafe fn scan_process_memory(
             (
                 Severity::Low,
                 format!(
-                    "{} private RWX JIT region(s) ({} KB) — legitimate JIT runtime verified ({})",
+                    "{} private RWX region(s) ({} KB), expected from a JIT compiler ({})",
                     rwx_regions,
                     rwx_total_bytes / 1024,
                     jit_lbl
@@ -156,7 +157,7 @@ unsafe fn scan_process_memory(
             (
                 Severity::High,
                 format!(
-                    "{} unbacked MEM_PRIVATE RWX region(s) ({} KB) in non-JIT native process — inspect for shellcode/reflective injection",
+                    "{} private RWX region(s) ({} KB) in a process with no known JIT compiler. Check for injected code",
                     rwx_regions,
                     rwx_total_bytes / 1024
                 ),
@@ -202,7 +203,12 @@ unsafe fn scan_process_modules(
             let low = mod_path.to_ascii_lowercase();
             let dll_name = low.rsplit('\\').next().unwrap_or(&low);
 
-            if jit_module.is_none() && is_jit_runtime_dll(dll_name) {
+            // Don't let a renamed DLL in Temp excuse the RWX memory it created
+            if jit_module.is_none()
+                && is_jit_runtime_dll(dll_name)
+                && (!is_user_writable_path(&low)
+                    || check_sig_cached(&mod_path, sig_cache) == TrustStatus::Verified)
+            {
                 jit_module = Some(dll_name.to_string());
             }
 
@@ -328,9 +334,4 @@ fn is_known_jit_process(name: &str, path: &str) -> bool {
     ) || p.contains("microsoft\\edge")
         || p.contains("google\\chrome")
         || p.contains("dotnet")
-}
-
-#[allow(dead_code)]
-fn _keep_prot_consts() -> u32 {
-    PAGE_EXECUTE | PAGE_EXECUTE_READ
 }

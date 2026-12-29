@@ -18,70 +18,50 @@ pub struct EventAlert {
     pub raw_excerpt: String,
 }
 
-/// Queries live Windows Event Logs directly via `wevtapi.dll` for high-signal DFIR attacker indicators.
-pub fn hunt_event_logs() -> Vec<EventAlert> {
+/// Searches the event logs for signs of an attack. The second list names the logs Windows would not
+/// let us read, so that "no events" is never mistaken for "nothing happened".
+pub fn hunt_event_logs() -> (Vec<EventAlert>, Vec<&'static str>) {
     let mut alerts = Vec::with_capacity(128);
+    let mut unreadable = Vec::new();
 
-    // 1. System Log: 7045 (Service Installed), 104 (Log Cleared), 7040 (Service Start Changed)
-    query_channel(
-        "System",
-        "System",
-        "*[System[(EventID=7045 or EventID=104 or EventID=7040)]]",
-        40,
-        &mut alerts,
-    );
-
-    // 2. Security Log (works when elevated / Event Log Readers): 1102, 4625, 4648, 4720, 4732, 4697, 4698
-    query_channel(
-        "Security",
-        "Security",
-        "*[System[(EventID=1102 or EventID=4625 or EventID=4648 or EventID=4720 or EventID=4732 or EventID=4697 or EventID=4698)]]",
-        45,
-        &mut alerts,
-    );
-
-    // 3. PowerShell Operational: 4104 (Script Block Execution — hunts obfuscation/AMSI/IEX/Download)
-    query_channel(
-        "Microsoft-Windows-PowerShell/Operational",
-        "PowerShell",
-        "*[System[(EventID=4104)]]",
-        40,
-        &mut alerts,
-    );
-
-    // 4. Windows Defender Operational: 1116/1117 (Malware Detected), 5001/5007 (RTP Disabled / Config Modified)
-    query_channel(
-        "Microsoft-Windows-Windows Defender/Operational",
-        "Defender",
-        "*[System[(EventID=1116 or EventID=1117 or EventID=5001 or EventID=5007)]]",
-        30,
-        &mut alerts,
-    );
-
-    // 5. TaskScheduler Operational: 106 (Task Registered), 140 (Task Updated)
-    query_channel(
-        "Microsoft-Windows-TaskScheduler/Operational",
-        "TaskSched",
-        "*[System[(EventID=106 or EventID=140)]]",
-        25,
-        &mut alerts,
-    );
+    // Channel, short name, event ids, how many of the newest events to look at. The noisy channels
+    // get high limits because most of their events are discarded by `analyze_event_xml`.
+    let sources: [(&str, &'static str, &[u32], usize); 5] = [
+        ("System", "System", &[104, 7040, 7045], 400),
+        ("Security", "Security", &[1102, 4625, 4648, 4697, 4698, 4720, 4732], 400),
+        ("Microsoft-Windows-PowerShell/Operational", "PowerShell", &[4104], 1000),
+        (
+            "Microsoft-Windows-Windows Defender/Operational",
+            "Defender",
+            &[1116, 1117, 5001, 5007],
+            200,
+        ),
+        ("Microsoft-Windows-TaskScheduler/Operational", "TaskSched", &[106, 140], 400),
+    ];
+    for (channel, short_name, ids, limit) in sources {
+        let any_id: Vec<String> = ids.iter().map(|id| format!("EventID={}", id)).collect();
+        let xpath = format!("*[System[({})]]", any_id.join(" or "));
+        if !query_channel(channel, short_name, &xpath, limit, &mut alerts) {
+            unreadable.push(short_name);
+        }
+    }
 
     alerts.sort_unstable_by(|a, b| {
         a.severity
             .cmp(&b.severity)
             .then_with(|| b.timestamp.cmp(&a.timestamp))
     });
-    alerts
+    (alerts, unreadable)
 }
 
+/// Returns false if the channel cannot be opened.
 fn query_channel(
     channel_path: &str,
     short_channel: &'static str,
     xpath: &str,
     max_events: usize,
     out: &mut Vec<EventAlert>,
-) {
+) -> bool {
     let ch_w = to_wide(channel_path);
     let q_w = to_wide(xpath);
     let h_query = unsafe {
@@ -93,7 +73,7 @@ fn query_channel(
         )
     };
     if h_query.is_null() {
-        return;
+        return false;
     }
 
     let mut batch: [HANDLE; 16] = [null_mut(); 16];
@@ -123,6 +103,7 @@ fn query_channel(
         }
         EvtClose(h_query);
     }
+    true
 }
 
 unsafe fn render_event_xml(ev: HANDLE, buf: &mut Vec<u16>) -> Option<String> {
@@ -270,17 +251,23 @@ pub fn analyze_event_xml(channel: &'static str, xml: &str) -> Option<EventAlert>
         }
         ("Security", 4698) | ("TaskSched", 106) | ("TaskSched", 140) => {
             let tname = extract_event_data(xml, "TaskName").unwrap_or_else(|| "Scheduled Task".into());
-            if tname.starts_with(r"\Microsoft\Windows\") {
+            // Windows updates its own tasks all the time, but malware also hides new ones there
+            let in_windows_folder = tname.starts_with(r"\Microsoft\Windows\");
+            if in_windows_folder && event_id == 140 {
                 return None;
             }
             Some(EventAlert {
                 timestamp,
                 channel,
                 event_id,
-                severity: Severity::Medium,
+                severity: if in_windows_folder { Severity::Low } else { Severity::Medium },
                 mitre: "T1053.005",
-                title: format!("Scheduled Task Registered: {}", tname),
-                summary: format!("Custom task {} created or modified", tname),
+                title: format!(
+                    "Scheduled Task {}: {}",
+                    if event_id == 140 { "Updated" } else { "Registered" },
+                    tname
+                ),
+                summary: "Check what the task runs in the Artifacts view".into(),
                 raw_excerpt: compact_xml_excerpt(xml),
             })
         }
@@ -391,12 +378,38 @@ fn extract_event_data(xml: &str, name: &str) -> Option<String> {
     None
 }
 
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+/// Decodes the predefined entities and character references in one pass, so that `&amp;quot;`
+/// comes out as `&quot;`.
+pub fn decode_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let decoded = rest.find(';').and_then(|end| {
+            let ch = match &rest[1..end] {
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                "quot" => '"',
+                "apos" => '\'',
+                name => {
+                    let code = name.strip_prefix('#')?;
+                    let value = match code.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => code.parse().ok()?,
+                    };
+                    char::from_u32(value)?
+                }
+            };
+            Some((ch, end + 1))
+        });
+        let (ch, consumed) = decoded.unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[consumed..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn format_iso_short(iso: &str) -> String {

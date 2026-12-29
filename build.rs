@@ -175,7 +175,7 @@ fn dist_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ((px - (ax + abx * t)).powi(2) + (py - (ay + aby * t)).powi(2)).sqrt()
 }
 
-/// Renders a glowing indigo/cyan tactical shield badge icon.
+/// Draws the shield icon.
 fn sample_shield_icon(u: f32, v: f32) -> [f32; 4] {
     let d_bg = sdf_round_rect(u, v, 0.5, 0.5, 0.45, 0.45, 0.20);
     if d_bg > 0.0 {
@@ -218,7 +218,7 @@ fn sample_shield_icon(u: f32, v: f32) -> [f32; 4] {
         }
     }
 
-    // Crisp checkmark / scan chevron inside shield
+    // Checkmark inside shield
     let d1 = dist_seg(u, v, 0.36, 0.52, 0.46, 0.63);
     let d2 = dist_seg(u, v, 0.46, 0.63, 0.66, 0.40);
     let d_chk = d1.min(d2);

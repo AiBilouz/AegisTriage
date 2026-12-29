@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use crate::win32::{
     to_wide, to_wide_no_null, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
     GdipAddPathArc, GdipAddPathPolygon, GdipClosePathFigure, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath,
+    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
     GdipDeleteStringFormat, GdipDrawArc, GdipDrawEllipse, GdipDrawLine, GdipDrawPath,
@@ -17,11 +17,11 @@ use crate::win32::{
     GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COMBINE_MODE_REPLACE, DIB_RGB_COLORS,
     FILL_MODE_ALTERNATE, FONT_STYLE_BOLD, FONT_STYLE_REGULAR, GdiplusStartupInput, HBITMAP, HDC,
-    HGDIOBJ, LINEAR_GRADIENT_VERTICAL, LINE_CAP_ROUND, LINE_JOIN_ROUND, PIXEL_OFFSET_HIGH_QUALITY,
+    HGDIOBJ, LINE_CAP_ROUND, LINE_JOIN_ROUND, PIXEL_OFFSET_HIGH_QUALITY,
     PointF, RectF, SMOOTHING_MODE_ANTI_ALIAS, SRCCOPY, STRING_ALIGNMENT_CENTER,
     STRING_ALIGNMENT_FAR, STRING_ALIGNMENT_NEAR, STRING_FORMAT_FLAGS_NO_WRAP,
     STRING_TRIMMING_ELLIPSIS_CHARACTER, STRING_TRIMMING_ELLIPSIS_PATH, TEXT_RENDERING_CLEAR_TYPE,
-    UNIT_PIXEL, WRAP_MODE_TILE_FLIP_XY,
+    UNIT_PIXEL,
 };
 
 pub struct GdiPlusGuard {
@@ -412,38 +412,6 @@ impl Canvas {
                 if GdipCreateSolidFill(argb, &mut b) == 0 && !b.is_null() {
                     GdipFillPath(self.g, b, path);
                     GdipDeleteBrush(b);
-                }
-                GdipDeletePath(path);
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn fill_round_gradient_v(&self, r: RectF, rad: f32, c1: u32, c2: u32) {
-        if r.width <= 0.0 || r.height <= 0.0 {
-            return;
-        }
-        let rad = rad.min(r.width * 0.5).min(r.height * 0.5);
-        if rad < 0.8 || r.width < 2.0 || r.height < 2.0 {
-            self.fill_rect(r, c1);
-            return;
-        }
-        if let Some(path) = build_round_rect_path(r, rad) {
-            unsafe {
-                let mut b = null_mut();
-                let rc = GdipCreateLineBrushFromRect(
-                    &r,
-                    c1,
-                    c2,
-                    LINEAR_GRADIENT_VERTICAL,
-                    WRAP_MODE_TILE_FLIP_XY,
-                    &mut b,
-                );
-                if rc == 0 && !b.is_null() {
-                    GdipFillPath(self.g, b, path);
-                    GdipDeleteBrush(b);
-                } else {
-                    self.fill_round_rect(r, rad, c1);
                 }
                 GdipDeletePath(path);
             }

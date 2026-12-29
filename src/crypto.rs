@@ -1,18 +1,18 @@
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use crate::theme;
 use crate::win32::{
     to_wide, BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
-    BCryptHashData, BCryptOpenAlgorithmProvider, CertCloseStore, CertEnumCertificatesInStore,
-    CertGetNameStringW, CryptMsgClose, CryptQueryObject, WinVerifyTrust,
-    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CRYPT_E_SECURITY_SETTINGS, GUID, HANDLE,
-    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_NOT_TRUSTED,
-    WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE,
-    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    BCryptHashData, BCryptOpenAlgorithmProvider, CertCloseStore, CertFreeCertificateContext,
+    CertGetNameStringW, CertGetSubjectCertificateFromStore, CryptMsgClose, CryptMsgGetParam,
+    CryptQueryObject, WinVerifyTrust, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CRYPT_E_SECURITY_SETTINGS, GUID, HANDLE, TRUST_E_BAD_DIGEST,
+    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_NOT_TRUSTED, WINTRUST_DATA,
+    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
+    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -53,13 +53,12 @@ pub struct SignatureInfo {
 }
 
 /// Computes lowercase hex SHA-256 of an in-memory byte slice using Windows CNG (`bcrypt.dll`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn sha256_bytes(data: &[u8]) -> Option<String> {
     cng_hash_slice("SHA256", 32, data)
 }
 
 /// Computes lowercase hex MD5 of an in-memory byte slice using Windows CNG (`bcrypt.dll`).
-#[allow(dead_code)]
 pub fn md5_bytes(data: &[u8]) -> Option<String> {
     cng_hash_slice("MD5", 16, data)
 }
@@ -185,7 +184,6 @@ fn open_cng_alg(name: &str) -> Option<HANDLE> {
     }
 }
 
-#[allow(dead_code)]
 fn cng_hash_slice(alg_name: &str, out_len: usize, data: &[u8]) -> Option<String> {
     let alg = open_cng_alg(alg_name)?;
     let mut h: HANDLE = null_mut();
@@ -221,29 +219,67 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Performs offline/cached WinVerifyTrust Authenticode verification and extracts the signer publisher name.
+/// Verifies a file's Authenticode signature, embedded or through a Windows catalog, without going
+/// online, and reads the publisher name.
 pub fn verify_authenticode(path: &str) -> SignatureInfo {
+    let unsigned_by = |status| SignatureInfo {
+        status,
+        signer: String::new(),
+    };
     if path.is_empty() {
-        return SignatureInfo {
-            status: TrustStatus::AccessDenied,
-            signer: String::new(),
-        };
+        return unsigned_by(TrustStatus::AccessDenied);
     }
-    if !Path::new(path).exists() {
-        return SignatureInfo {
-            status: TrustStatus::Missing,
-            signer: String::new(),
-        };
+    // "Not there" and "not allowed to look" are different findings.
+    if let Err(e) = std::fs::metadata(path) {
+        return unsigned_by(match e.kind() {
+            std::io::ErrorKind::PermissionDenied => TrustStatus::AccessDenied,
+            _ => TrustStatus::Missing,
+        });
     }
 
     let wide_path = to_wide(path);
+    let rc = win_verify_trust(&wide_path);
+    let signer = embedded_signer(&wide_path);
+    let status = match rc {
+        0 => TrustStatus::Verified,
+        TRUST_E_NOSIGNATURE => {
+            if let Some(signer) = catalog_signer(&wide_path) {
+                return SignatureInfo {
+                    status: TrustStatus::Verified,
+                    signer,
+                };
+            }
+            TrustStatus::Unsigned
+        }
+        TRUST_E_BAD_DIGEST
+        | TRUST_E_EXPLICIT_DISTRUST
+        | TRUST_E_SUBJECT_NOT_TRUSTED
+        | CRYPT_E_SECURITY_SETTINGS => TrustStatus::Untrusted,
+        // Any other failure (untrusted root, expired, ...) still means a signature was present
+        _ if signer.is_some() => TrustStatus::Untrusted,
+        _ => TrustStatus::Unsigned,
+    };
+    SignatureInfo {
+        status,
+        signer: signer.unwrap_or_default(),
+    }
+}
+
+fn win_verify_trust(wide_path: &[u16]) -> i32 {
+    // WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+    let mut action = GUID {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: wide_path.as_ptr(),
         hFile: null_mut(),
         pgKnownSubject: null(),
     };
-    let mut wtd = WINTRUST_DATA {
+    let mut data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         pPolicyCallbackData: null_mut(),
         pSIPClientData: null_mut(),
@@ -258,49 +294,13 @@ pub fn verify_authenticode(path: &str) -> SignatureInfo {
         dwUIContext: 0,
         pSignatureSettings: null_mut(),
     };
-
-    // WINTRUST_ACTION_GENERIC_VERIFY_V2 {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
-    let mut action = GUID {
-        data1: 0x00AA_C56B,
-        data2: 0xCD44,
-        data3: 0x11D0,
-        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
-    };
-
-    let rc = unsafe { WinVerifyTrust(null_mut(), &mut action, &mut wtd as *mut _ as *mut _) };
-
-    // Always close WVT state data to prevent memory/handle leaks
-    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
     unsafe {
-        WinVerifyTrust(null_mut(), &mut action, &mut wtd as *mut _ as *mut _);
+        let rc = WinVerifyTrust(null_mut(), &mut action, &mut data as *mut _ as *mut _);
+        // The state opened by VERIFY has to be closed whatever the outcome
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(null_mut(), &mut action, &mut data as *mut _ as *mut _);
+        rc
     }
-
-    let mut signer = extract_embedded_signer(&wide_path).unwrap_or_default();
-
-    let status = if rc == 0 {
-        TrustStatus::Verified
-    } else if rc == TRUST_E_NOSIGNATURE {
-        // Fallback to Windows System Catalog verification (for catalog-signed OS binaries)
-        if let Some(cat_signer) = verify_via_system_catalog(&wide_path) {
-            if signer.is_empty() {
-                signer = cat_signer;
-            }
-            TrustStatus::Verified
-        } else {
-            TrustStatus::Unsigned
-        }
-    } else if rc == TRUST_E_EXPLICIT_DISTRUST
-        || rc == TRUST_E_SUBJECT_NOT_TRUSTED
-        || rc == CRYPT_E_SECURITY_SETTINGS
-    {
-        TrustStatus::Untrusted
-    } else if !signer.is_empty() {
-        TrustStatus::Untrusted
-    } else {
-        TrustStatus::Unsigned
-    };
-
-    SignatureInfo { status, signer }
 }
 
 #[repr(C)]
@@ -309,12 +309,24 @@ struct CATALOG_INFO {
     wsz_catalog_file: [u16; 260],
 }
 
-/// Checks if a binary's SHA-1/SHA-256 hash is trusted in the Windows OS Security Catalogs (`CatRoot`).
-fn verify_via_system_catalog(wide_path: &[u16]) -> Option<String> {
-    use crate::win32::{CloseHandle, GetProcAddress, LoadLibraryW, INVALID_HANDLE_VALUE};
-    use std::ffi::c_void;
+/// Looks the file up in the Windows security catalogs, which is how most Windows files are signed.
+/// Returns the publisher if a catalog lists the file and the catalog itself verifies.
+fn catalog_signer(wide_path: &[u16]) -> Option<String> {
+    // Catalogs list files by SHA-256, SHA-1 or both, so both have to be tried.
+    ["SHA256", "SHA1"]
+        .into_iter()
+        .find_map(|algorithm| find_catalog(wide_path, algorithm))
+        .filter(|catalog| win_verify_trust(catalog) == 0)
+        .map(|catalog| {
+            let signer = embedded_signer(&catalog).unwrap_or_else(|| "Unknown publisher".to_string());
+            format!("{} (Catalog)", signer)
+        })
+}
 
-    // Open file read-only via CreateFileW
+fn find_catalog(wide_path: &[u16], algorithm: &str) -> Option<[u16; 260]> {
+    use crate::win32::{CloseHandle, GetProcAddress, LoadLibraryW, INVALID_HANDLE_VALUE};
+    use std::ffi::{c_void, CStr};
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateFileW(
@@ -327,185 +339,142 @@ fn verify_via_system_catalog(wide_path: &[u16]) -> Option<String> {
             hTemplateFile: HANDLE,
         ) -> HANDLE;
     }
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const SHARE_ALL: u32 = 7;
+    const OPEN_EXISTING: u32 = 3;
 
-    let wt_name = to_wide("wintrust.dll");
-    let wt = unsafe { LoadLibraryW(wt_name.as_ptr()) };
-    if wt.is_null() {
-        return None;
-    }
-
-    let p_acq = unsafe { GetProcAddress(wt, b"CryptCATAdminAcquireContext\0".as_ptr()) };
-    let p_calc = unsafe { GetProcAddress(wt, b"CryptCATAdminCalcHashFromFileHandle\0".as_ptr()) };
-    let p_enum = unsafe { GetProcAddress(wt, b"CryptCATAdminEnumCatalogFromHash\0".as_ptr()) };
-    let p_info = unsafe { GetProcAddress(wt, b"CryptCATCatalogInfoFromContext\0".as_ptr()) };
-    let p_rel_cat = unsafe { GetProcAddress(wt, b"CryptCATAdminReleaseCatalogContext\0".as_ptr()) };
-    let p_rel_ctx = unsafe { GetProcAddress(wt, b"CryptCATAdminReleaseContext\0".as_ptr()) };
-    if p_acq.is_null() || p_calc.is_null() || p_enum.is_null() || p_info.is_null() || p_rel_cat.is_null() || p_rel_ctx.is_null() {
-        return None;
-    }
-
-    type FnAcq = unsafe extern "system" fn(*mut HANDLE, *const GUID, u32) -> i32;
-    type FnCalc = unsafe extern "system" fn(HANDLE, *mut u32, *mut u8, u32) -> i32;
-    type FnEnum = unsafe extern "system" fn(HANDLE, *const u8, u32, u32, *mut HANDLE) -> HANDLE;
-    type FnInfo = unsafe extern "system" fn(HANDLE, *mut CATALOG_INFO, u32) -> i32;
-    type FnRelCat = unsafe extern "system" fn(HANDLE, HANDLE, u32) -> i32;
-    type FnRelCtx = unsafe extern "system" fn(HANDLE, u32) -> i32;
-
-    let acq: FnAcq = unsafe { std::mem::transmute(p_acq) };
-    let calc: FnCalc = unsafe { std::mem::transmute(p_calc) };
-    let enum_cat: FnEnum = unsafe { std::mem::transmute(p_enum) };
-    let cat_info: FnInfo = unsafe { std::mem::transmute(p_info) };
-    let rel_cat: FnRelCat = unsafe { std::mem::transmute(p_rel_cat) };
-    let rel_ctx: FnRelCtx = unsafe { std::mem::transmute(p_rel_ctx) };
-
-    // GENERIC_READ = 0x80000000, FILE_SHARE_READ|WRITE|DELETE = 7, OPEN_EXISTING = 3
-    let h_file = unsafe {
-        CreateFileW(wide_path.as_ptr(), 0x8000_0000, 7, null_mut(), 3, 0, null_mut())
-    };
-    if h_file == INVALID_HANDLE_VALUE || h_file.is_null() {
-        return None;
-    }
-
-    let mut h_admin: HANDLE = null_mut();
-    let mut result = None;
+    type AcquireContext2 =
+        unsafe extern "system" fn(*mut HANDLE, *const GUID, *const u16, *const c_void, u32) -> i32;
+    type CalcHash2 = unsafe extern "system" fn(HANDLE, HANDLE, *mut u32, *mut u8, u32) -> i32;
+    type EnumCatalog = unsafe extern "system" fn(HANDLE, *const u8, u32, u32, *mut HANDLE) -> HANDLE;
+    type CatalogInfo = unsafe extern "system" fn(HANDLE, *mut CATALOG_INFO, u32) -> i32;
+    type ReleaseCatalog = unsafe extern "system" fn(HANDLE, HANDLE, u32) -> i32;
+    type ReleaseContext = unsafe extern "system" fn(HANDLE, u32) -> i32;
 
     unsafe {
-        if acq(&mut h_admin, null(), 0) != 0 && !h_admin.is_null() {
-            let mut hash_len = 0u32;
-            let _ = calc(h_file, &mut hash_len, null_mut(), 0);
-            if hash_len > 0 && hash_len <= 128 {
-                let mut hash_buf = vec![0u8; hash_len as usize];
-                if calc(h_file, &mut hash_len, hash_buf.as_mut_ptr(), 0) != 0 {
-                    let h_cat = enum_cat(h_admin, hash_buf.as_ptr(), hash_len, 0, null_mut());
-                    if !h_cat.is_null() {
-                        let mut ci = CATALOG_INFO {
-                            cb_struct: std::mem::size_of::<CATALOG_INFO>() as u32,
-                            wsz_catalog_file: [0u16; 260],
-                        };
-                        if cat_info(h_cat, &mut ci, 0) != 0 {
-                            // Verify the matched .cat file itself with WinVerifyTrust
-                            let mut fi = WINTRUST_FILE_INFO {
-                                cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-                                pcwszFilePath: ci.wsz_catalog_file.as_ptr(),
-                                hFile: null_mut(),
-                                pgKnownSubject: null(),
-                            };
-                            let mut wtd = WINTRUST_DATA {
-                                cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-                                pPolicyCallbackData: null_mut(),
-                                pSIPClientData: null_mut(),
-                                dwUIChoice: WTD_UI_NONE,
-                                fdwRevocationChecks: WTD_REVOKE_NONE,
-                                dwUnionChoice: WTD_CHOICE_FILE,
-                                pFile: &mut fi,
-                                dwStateAction: WTD_STATEACTION_VERIFY,
-                                hWVTStateData: null_mut(),
-                                pwszURLReference: null(),
-                                dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-                                dwUIContext: 0,
-                                pSignatureSettings: null_mut(),
-                            };
-                            let mut action = GUID {
-                                data1: 0x00AA_C56B,
-                                data2: 0xCD44,
-                                data3: 0x11D0,
-                                data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
-                            };
-                            let cat_rc = WinVerifyTrust(null_mut(), &mut action, &mut wtd as *mut _ as *mut _);
-                            wtd.dwStateAction = WTD_STATEACTION_CLOSE;
-                            WinVerifyTrust(null_mut(), &mut action, &mut wtd as *mut _ as *mut _);
-                            if cat_rc == 0 {
-                                let signer = extract_embedded_signer(&ci.wsz_catalog_file)
-                                    .unwrap_or_else(|| String::from("Microsoft Windows (Catalog)"));
-                                result = Some(format!("{} (Catalog)", signer));
-                            }
-                        }
-                        rel_cat(h_admin, h_cat, 0);
+        let wintrust = LoadLibraryW(to_wide("wintrust.dll").as_ptr());
+        if wintrust.is_null() {
+            return None;
+        }
+        let load = |name: &CStr| {
+            let address = GetProcAddress(wintrust, name.as_ptr().cast());
+            (!address.is_null()).then_some(address)
+        };
+        let acquire: AcquireContext2 = std::mem::transmute(load(c"CryptCATAdminAcquireContext2")?);
+        let calc_hash: CalcHash2 = std::mem::transmute(load(c"CryptCATAdminCalcHashFromFileHandle2")?);
+        let enum_catalog: EnumCatalog = std::mem::transmute(load(c"CryptCATAdminEnumCatalogFromHash")?);
+        let catalog_info: CatalogInfo = std::mem::transmute(load(c"CryptCATCatalogInfoFromContext")?);
+        let release_catalog: ReleaseCatalog =
+            std::mem::transmute(load(c"CryptCATAdminReleaseCatalogContext")?);
+        let release_context: ReleaseContext = std::mem::transmute(load(c"CryptCATAdminReleaseContext")?);
+
+        let file = CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            SHARE_ALL,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if file == INVALID_HANDLE_VALUE || file.is_null() {
+            return None;
+        }
+
+        let mut found = None;
+        let mut admin: HANDLE = null_mut();
+        if acquire(&mut admin, null(), to_wide(algorithm).as_ptr(), null(), 0) != 0 {
+            let mut hash = [0u8; 64];
+            let mut hash_len = hash.len() as u32;
+            if calc_hash(admin, file, &mut hash_len, hash.as_mut_ptr(), 0) != 0 {
+                let catalog = enum_catalog(admin, hash.as_ptr(), hash_len, 0, null_mut());
+                if !catalog.is_null() {
+                    let mut info = CATALOG_INFO {
+                        cb_struct: std::mem::size_of::<CATALOG_INFO>() as u32,
+                        wsz_catalog_file: [0; 260],
+                    };
+                    if catalog_info(catalog, &mut info, 0) != 0 {
+                        found = Some(info.wsz_catalog_file);
                     }
+                    release_catalog(admin, catalog, 0);
                 }
             }
-            rel_ctx(h_admin, 0);
+            release_context(admin, 0);
         }
-        CloseHandle(h_file);
+        CloseHandle(file);
+        found
     }
-
-    result
 }
 
-/// Extracts the leaf publisher display name from an embedded Authenticode PKCS#7 signature.
-fn extract_embedded_signer(wide_path: &[u16]) -> Option<String> {
-    let mut h_store: HANDLE = null_mut();
-    let mut h_msg: HANDLE = null_mut();
-    let ok = unsafe {
-        CryptQueryObject(
+/// Name on the certificate that signed the file.
+///
+/// A signature carries a bag of certificates and anyone can add unrelated ones to it, so the
+/// signer is looked up through the message's signer info, never guessed from the names in the bag.
+fn embedded_signer(wide_path: &[u16]) -> Option<String> {
+    const CMSG_SIGNER_CERT_INFO_PARAM: u32 = 7;
+    const X509_AND_PKCS7: u32 = 0x0001_0001;
+
+    let mut store: HANDLE = null_mut();
+    let mut message: HANDLE = null_mut();
+    unsafe {
+        let ok = CryptQueryObject(
             CERT_QUERY_OBJECT_FILE,
             wide_path.as_ptr() as *const _,
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
             CERT_QUERY_FORMAT_FLAG_BINARY,
             0,
             null_mut(),
             null_mut(),
             null_mut(),
-            &mut h_store,
-            &mut h_msg,
+            &mut store,
+            &mut message,
             null_mut(),
-        )
-    };
-    if ok == 0 || h_store.is_null() {
-        unsafe {
-            if !h_msg.is_null() {
-                CryptMsgClose(h_msg);
-            }
-        }
-        return None;
-    }
-
-    let mut candidates = Vec::new();
-    let mut prev: *const std::ffi::c_void = null();
-    let mut name_buf = [0u16; 256];
-
-    unsafe {
-        loop {
-            let cert = CertEnumCertificatesInStore(h_store, prev);
-            if cert.is_null() {
-                break;
-            }
-            let n = CertGetNameStringW(
-                cert,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                null(),
-                name_buf.as_mut_ptr(),
-                name_buf.len() as u32,
-            );
-            if n > 1 {
-                let s = String::from_utf16_lossy(&name_buf[..(n as usize - 1)]);
-                if !s.trim().is_empty() {
-                    candidates.push(s);
+        );
+        let mut name = None;
+        if ok != 0 && !store.is_null() && !message.is_null() {
+            let mut size = 0u32;
+            CryptMsgGetParam(message, CMSG_SIGNER_CERT_INFO_PARAM, 0, null_mut(), &mut size);
+            // u64 elements keep the CERT_INFO that Windows writes here properly aligned
+            let mut info = vec![0u64; (size as usize).div_ceil(8)];
+            if size > 0
+                && CryptMsgGetParam(
+                    message,
+                    CMSG_SIGNER_CERT_INFO_PARAM,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    &mut size,
+                ) != 0
+            {
+                let cert = CertGetSubjectCertificateFromStore(store, X509_AND_PKCS7, info.as_ptr().cast());
+                if !cert.is_null() {
+                    name = certificate_name(cert);
+                    CertFreeCertificateContext(cert);
                 }
             }
-            prev = cert;
         }
-        CertCloseStore(h_store, 0);
-        if !h_msg.is_null() {
-            CryptMsgClose(h_msg);
+        if !message.is_null() {
+            CryptMsgClose(message);
         }
+        if !store.is_null() {
+            CertCloseStore(store, 0);
+        }
+        name
     }
+}
 
-    // Prefer end-entity publisher certificate over CA / Timestamp / Root certs
-    for c in &candidates {
-        let low = c.to_ascii_lowercase();
-        if !low.contains("root")
-            && !low.contains("authority")
-            && !low.contains("timestamp")
-            && !low.contains(" ca")
-            && !low.contains("pca")
-            && !low.contains("signing service")
-        {
-            return Some(c.clone());
-        }
-    }
-    candidates.into_iter().next()
+unsafe fn certificate_name(cert: *const std::ffi::c_void) -> Option<String> {
+    let mut buf = [0u16; 256];
+    let len = CertGetNameStringW(
+        cert,
+        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0,
+        null(),
+        buf.as_mut_ptr(),
+        buf.len() as u32,
+    );
+    // The length includes the terminator; 1 means empty
+    let name = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]);
+    (!name.trim().is_empty()).then_some(name)
 }
 
 /// Computes exact Shannon entropy in bits/byte (`0.00` = uniform, `8.00` = pure random/encrypted/compressed).

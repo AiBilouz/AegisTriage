@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -22,7 +23,7 @@ use crate::win32::{
     open_ioc_file_dialog, open_url, paste_from_clipboard, reveal_in_explorer, save_report_dialog,
     to_wide, AppendMenuW, BeginPaint, ClientToScreen, CreatePopupMenu, DefWindowProcW, DestroyMenu,
     DestroyWindow, DragAcceptFiles, EndPaint, GetClientRect, GetWindowLongPtrW, InvalidateRect,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, SetCursor, SetTimer, SetWindowLongPtrW,
+    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, ReleaseCapture, SetCapture, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPos, TrackMouseEvent, TrackPopupMenu, GWLP_USERDATA, HDROP, HTCLIENT, HWND, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, LPARAM, LRESULT, MF_SEPARATOR, MF_STRING, MINMAXINFO, PAINTSTRUCT, POINT,
     RECT, RectF, TME_LEAVE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACKMOUSEEVENT, UINT,
@@ -179,10 +180,12 @@ pub enum ArtFilter {
     Pipes,
     Hosts,
     Ads,
+    Firewall,
+    Admins,
 }
 
 impl ArtFilter {
-    pub const ALL: [ArtFilter; 7] = [
+    pub const ALL: [ArtFilter; 9] = [
         ArtFilter::All,
         ArtFilter::Flagged,
         ArtFilter::Tasks,
@@ -190,16 +193,20 @@ impl ArtFilter {
         ArtFilter::Pipes,
         ArtFilter::Hosts,
         ArtFilter::Ads,
+        ArtFilter::Firewall,
+        ArtFilter::Admins,
     ];
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Flagged => "Flagged",
             Self::Tasks => "Tasks",
-            Self::Exclusions => "AV Exclusions",
-            Self::Pipes => "Named Pipes",
+            Self::Exclusions => "Exclusions",
+            Self::Pipes => "Pipes",
             Self::Hosts => "Hosts",
-            Self::Ads => "NTFS ADS",
+            Self::Ads => "ADS",
+            Self::Firewall => "Firewall",
+            Self::Admins => "Admins",
         }
     }
 }
@@ -279,6 +286,20 @@ enum HitAction {
     ScrollbarTrack,
 }
 
+/// Work that opens a modal window (dialog, menu, shell prompt).
+///
+/// Modal windows run their own message loop, which calls back into `wnd_proc`. They are therefore
+/// started by `run_deferred` after the current message is done and `AppState` is no longer borrowed.
+enum Deferred {
+    OpenPe,
+    Export,
+    ScanFolder,
+    LoadIocs,
+    OpenUrl(String),
+    Reveal(String),
+    FileMenu { path: String, sha256: String, x: i32, y: i32 },
+}
+
 #[derive(Clone)]
 struct HitZone {
     rect: RectF,
@@ -313,10 +334,12 @@ pub struct AppState {
     fonts: FontCache,
 
     triage_slot: Arc<Mutex<Option<TriageReport>>>,
-    pe_slot: Arc<Mutex<Option<PeReport>>>,
+    /// Finished analysis, tagged with the request it belongs to.
+    pe_slot: Arc<Mutex<Option<(u64, PeReport)>>>,
+    pe_request: u64,
     ioc_slot: Arc<Mutex<Option<IocScanSummary>>>,
-    report: Option<TriageReport>,
-    pe_report: Option<PeReport>,
+    report: Option<Rc<TriageReport>>,
+    pe_report: Option<Rc<PeReport>>,
     ioc_summary: Option<IocScanSummary>,
     custom_iocs: CustomIocSet,
 
@@ -345,7 +368,9 @@ pub struct AppState {
     dragging_scroll: bool,
     drag_scroll_offset: f32,
 
-    hovered_zone: Option<usize>,
+    mouse: Option<(f32, f32)>,
+    hovered_zone: Option<HitZone>,
+    deferred: Option<Deferred>,
     hit_zones: Vec<HitZone>,
     anim_started: Instant,
     toast: Option<Toast>,
@@ -369,6 +394,7 @@ impl AppState {
             fonts: FontCache::new(scale),
             triage_slot: Arc::new(Mutex::new(None)),
             pe_slot: Arc::new(Mutex::new(None)),
+            pe_request: 0,
             ioc_slot: Arc::new(Mutex::new(None)),
             report: None,
             pe_report: None,
@@ -395,7 +421,9 @@ impl AppState {
             scroll_info: ScrollInfo::default(),
             dragging_scroll: false,
             drag_scroll_offset: 0.0,
+            mouse: None,
             hovered_zone: None,
+            deferred: None,
             hit_zones: Vec::with_capacity(256),
             anim_started: Instant::now(),
             toast: None,
@@ -411,18 +439,19 @@ impl AppState {
         }
         self.start_triage_scan();
 
-        let default_pe = self
-            .config
-            .inspect_pe_path
-            .clone()
-            .unwrap_or_else(|| String::from(r"C:\Windows\System32\cmd.exe"));
-        self.start_pe_analysis(default_pe, false);
+        if let Some(path) = self.config.inspect_pe_path.clone() {
+            self.start_pe_analysis(path, false);
+        }
 
         if let Some(ioc_dir) = self.config.scan_ioc_path.clone() {
             self.start_ioc_scan(vec![PathBuf::from(&ioc_dir)], ioc_dir);
         } else if self.active_tab == ViewTab::IocScanner {
-            self.start_ioc_scan(default_hotspot_paths(), "User Hotspots (Downloads / Desktop / Startup / Temp)".into());
+            self.scan_hotspots();
         }
+    }
+
+    fn scan_hotspots(&mut self) {
+        self.start_ioc_scan(default_hotspot_paths(), "Downloads, Desktop, Startup, Temp".into());
     }
 
     fn start_triage_scan(&mut self) {
@@ -454,12 +483,17 @@ impl AppState {
             self.active_tab = ViewTab::PeForensics;
             self.scroll_y = 0.0;
         }
+        // A large file picked first can finish after a small one picked next. Only the latest counts.
+        self.pe_request += 1;
+        let request = self.pe_request;
         let slot = Arc::clone(&self.pe_slot);
         let hwnd_raw = self.hwnd as usize;
         thread::spawn(move || {
             let rep = analyze_pe_file(&path);
             if let Ok(mut g) = slot.lock() {
-                *g = Some(rep);
+                if g.as_ref().is_none_or(|(waiting, _)| *waiting < request) {
+                    *g = Some((request, rep));
+                }
             }
             unsafe {
                 PostMessageW(hwnd_raw as HWND, WM_APP_PE_DONE, 0, 0);
@@ -469,7 +503,12 @@ impl AppState {
     }
 
     fn start_ioc_scan(&mut self, roots: Vec<PathBuf>, label: String) {
-        if self.scanning_ioc || roots.is_empty() {
+        if roots.is_empty() {
+            return;
+        }
+        if self.scanning_ioc {
+            self.set_toast("A scan is already running".into(), theme::ACCENT_AMBER);
+            self.invalidate();
             return;
         }
         self.scanning_ioc = true;
@@ -496,14 +535,14 @@ impl AppState {
                 rep.redact_pii();
             }
             let msg = format!(
-                "Elite Triage complete ({} ms) • Score {}/100 • {} events • {} memory • {} artifacts",
+                "Triage finished in {} ms • Score {}/100 • {} events • {} memory • {} artifacts",
                 rep.duration_ms,
                 rep.posture_score,
                 rep.event_alerts.len(),
                 rep.memory_findings.len(),
                 rep.artifacts.len()
             );
-            self.report = Some(rep);
+            self.report = Some(Rc::new(rep));
             self.selected_persist = None;
             self.selected_proc = None;
             self.selected_evt = None;
@@ -517,11 +556,14 @@ impl AppState {
     }
 
     fn on_pe_done(&mut self) {
-        self.scanning_pe = false;
-        let pe_opt = self.pe_slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(rep) = pe_opt {
+        let finished = self.pe_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some((_, mut rep)) = finished.filter(|(request, _)| *request == self.pe_request) {
+            self.scanning_pe = false;
+            if self.config.redact {
+                rep.redact_pii();
+            }
             let name = rep.file_name.clone();
-            self.pe_report = Some(rep);
+            self.pe_report = Some(Rc::new(rep));
             if self.config.screenshot_path.is_none() && self.active_tab == ViewTab::PeForensics {
                 self.set_toast(format!("Analyzed PE binary: {}", name), theme::ACCENT_CYAN);
             }
@@ -532,7 +574,10 @@ impl AppState {
     fn on_ioc_done(&mut self) {
         self.scanning_ioc = false;
         let ioc_opt = self.ioc_slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(sum) = ioc_opt {
+        if let Some(mut sum) = ioc_opt {
+            if self.config.redact {
+                sum.redact_pii();
+            }
             let msg = format!(
                 "IOC scan complete: {} files in {} ms • {} match(es)",
                 sum.files_scanned,
@@ -568,24 +613,7 @@ impl AppState {
             self.active_tab = tab;
             self.scroll_y = 0.0;
             if tab == ViewTab::IocScanner && self.ioc_summary.is_none() && !self.scanning_ioc {
-                self.start_ioc_scan(
-                    default_hotspot_paths(),
-                    "User Hotspots (Downloads / Desktop / Startup / Temp)".into(),
-                );
-            }
-            self.invalidate();
-        }
-    }
-
-    fn action_export(&mut self) {
-        let Some(rep) = &self.report else {
-            return;
-        };
-        let def = format!("aegistriage_{}.json", rep.host_name.to_ascii_lowercase());
-        if let Some(path) = save_report_dialog(self.hwnd, &def) {
-            match rep.export_report(&path) {
-                Ok(()) => self.set_toast(format!("Exported full DFIR bundle to {}", path), theme::ACCENT_EMERALD),
-                Err(e) => self.set_toast(format!("Export failed: {}", e), theme::ACCENT_CRIMSON),
+                self.scan_hotspots();
             }
             self.invalidate();
         }
@@ -648,7 +676,7 @@ impl AppState {
         if let Some(canvas) = Canvas::from_hdc(self.frame_surface.hdc) {
             canvas.clear(theme::BG_BASE);
             self.draw_top_bar(&canvas, &m);
-            self.draw_tactical_rail(&canvas, &m);
+            self.draw_nav_rail(&canvas, &m);
 
             if self.report.is_none()
                 && self.active_tab != ViewTab::PeForensics
@@ -676,13 +704,18 @@ impl AppState {
             EndPaint(self.hwnd, &mut ps);
         }
 
+        // Rows move under a still cursor when new data arrives or the list scrolls
+        if self.update_hovered_zone() {
+            self.invalidate();
+        }
+
         if let Some(shot_path) = self.config.screenshot_path.clone() {
             let need_ioc = self.active_tab == ViewTab::IocScanner;
             let ready = !self.scanning_triage
                 && !self.scanning_pe
                 && (!need_ioc || (!self.scanning_ioc && self.ioc_summary.is_some()))
                 && self.report.is_some()
-                && self.pe_report.is_some();
+                && (self.config.inspect_pe_path.is_none() || self.pe_report.is_some());
             if !self.screenshot_captured && ready {
                 self.screenshot_captured = true;
                 let _ = self.frame_surface.save_bmp(&shot_path);
@@ -694,10 +727,18 @@ impl AppState {
     }
 
     fn is_hovered(&self, act: &HitAction) -> bool {
-        self.hovered_zone
-            .and_then(|i| self.hit_zones.get(i))
-            .map(|z| &z.action == act)
-            .unwrap_or(false)
+        self.hovered_zone.as_ref().is_some_and(|z| &z.action == act)
+    }
+
+    /// Looks up the zone under the cursor and reports whether it changed.
+    fn update_hovered_zone(&mut self) -> bool {
+        let zone = self
+            .mouse
+            .and_then(|(x, y)| self.hit_test(x, y))
+            .map(|i| self.hit_zones[i].clone());
+        let changed = zone.as_ref().map(|z| &z.action) != self.hovered_zone.as_ref().map(|z| &z.action);
+        self.hovered_zone = zone;
+        changed
     }
 
     fn push_zone(&mut self, rect: RectF, action: HitAction, pointer: bool, ibeam: bool) {
@@ -768,7 +809,7 @@ impl AppState {
 
         let exp_w = dp(94.0, s);
         rx -= exp_w;
-        self.draw_button(c, RectF::new(rx, btn_y, exp_w, btn_h), "Export DFIR", &HitAction::Export, None);
+        self.draw_button(c, RectF::new(rx, btn_y, exp_w, btn_h), "Export", &HitAction::Export, None);
         rx -= gap;
 
         let scan_w = dp(80.0, s);
@@ -821,7 +862,7 @@ impl AppState {
         }
     }
 
-    fn draw_tactical_rail(&mut self, c: &Canvas, m: &LayoutMetrics) {
+    fn draw_nav_rail(&mut self, c: &Canvas, m: &LayoutMetrics) {
         let s = self.scale;
         c.fill_rect(m.rail, theme::BG_NAV);
         c.draw_line(m.rail.right() - 1.0, m.rail.y, m.rail.right() - 1.0, m.rail.bottom(), theme::BORDER_SUBTLE, 1.0);
@@ -993,7 +1034,7 @@ impl AppState {
         c.fill_round_rect(card, dp(12.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(card, dp(12.0, s), theme::BORDER_STRONG, 1.0);
         c.draw_aegis_logo(card.x + dp(22.0, s), card.y + dp(24.0, s), dp(36.0, s));
-        c.draw_text("Running Elite DFIR Endpoint Triage...", RectF::new(card.x + dp(70.0, s), card.y + dp(22.0, s), cw - dp(90.0, s), dp(22.0, s)), self.fonts.title, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+        c.draw_text("Checking this computer...", RectF::new(card.x + dp(70.0, s), card.y + dp(22.0, s), cw - dp(90.0, s), dp(22.0, s)), self.fonts.title, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         c.draw_text("Posture • Persistence • Authenticode/Catalog • Event Logs • RWX Memory • Artifacts", RectF::new(card.x + dp(70.0, s), card.y + dp(46.0, s), cw - dp(90.0, s), dp(18.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let bar = RectF::new(card.x + dp(22.0, s), card.bottom() - dp(32.0, s), cw - dp(44.0, s), dp(6.0, s));
         c.fill_round_rect(bar, dp(3.0, s), theme::BG_BASE);
@@ -1095,7 +1136,7 @@ impl AppState {
             cy += rh + dp(5.0, s);
         }
 
-        // Bottom 12-Control Matrix
+        // Coverage gaps first, then the hardening checks
         let mat_y = top_y + top_h + gap;
         let panel = RectF::new(m.body.x + pad, mat_y, inner_w, (m.body.bottom() - pad - mat_y).max(80.0));
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
@@ -1103,8 +1144,9 @@ impl AppState {
 
         let q = self.search_query.trim().to_ascii_lowercase();
         let rows: Vec<_> = rep
-            .posture_checks
+            .coverage_gaps
             .iter()
+            .chain(&rep.posture_checks)
             .filter(|ck| {
                 q.is_empty()
                     || ck.title.to_ascii_lowercase().contains(&q)
@@ -1690,7 +1732,7 @@ impl AppState {
         let signer_txt = if pr.signature.signer.is_empty() { pr.signature.status.label().into() } else { format!("{} ({})", pr.signature.status.label(), pr.signature.signer) };
 
         let rows = [
-            ("Process / parent", format!("PID {}  •  Parent PID {}  •  {}", pr.pid, pr.ppid, pr.mitre)),
+            ("Process / parent", format!("PID {}  •  Parent: {} ({})  •  {}", pr.pid, pr.parent_name, pr.ppid, pr.mitre)),
             ("Authenticode trust", signer_txt),
             ("Assessment", pr.reason.clone()),
             ("External TCP peers", peers_txt),
@@ -1909,6 +1951,8 @@ impl AppState {
             rep.artifacts.iter().filter(|a| a.kind == "Named Pipe").count(),
             rep.artifacts.iter().filter(|a| a.kind == "Hosts File").count(),
             rep.artifacts.iter().filter(|a| a.kind == "NTFS ADS").count(),
+            rep.artifacts.iter().filter(|a| a.kind == "Firewall").count(),
+            rep.artifacts.iter().filter(|a| a.kind == "Local Admin").count(),
         ];
 
         for (filt, cnt) in ArtFilter::ALL.iter().zip(counts.iter()) {
@@ -1939,6 +1983,8 @@ impl AppState {
                     ArtFilter::Pipes => a.kind == "Named Pipe",
                     ArtFilter::Hosts => a.kind == "Hosts File",
                     ArtFilter::Ads => a.kind == "NTFS ADS",
+                    ArtFilter::Firewall => a.kind == "Firewall",
+                    ArtFilter::Admins => a.kind == "Local Admin",
                 };
                 if !ok_f { return false; }
                 q.is_empty()
@@ -2088,24 +2134,34 @@ impl AppState {
         c.stroke_round_rect(top, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
         let p = dp(16.0, s);
-        let right_actions_w = dp(244.0, s);
+        let right_actions_w = dp(352.0, s);
         c.draw_text(&pe.file_name, RectF::new(top.x + p, top.y + dp(12.0, s), top.width - p * 2.0 - right_actions_w, dp(22.0, s)), self.fonts.title, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         c.draw_text(&pe.file_path, RectF::new(top.x + p, top.y + dp(34.0, s), top.width - p * 2.0 - right_actions_w, dp(16.0, s)), self.fonts.small, self.fonts.fmt_path_mid, theme::TEXT_SECONDARY);
 
         let bx = top.right() - p - right_actions_w;
-        let bw = (right_actions_w - dp(8.0, s)) * 0.5;
+        let bgap = dp(6.0, s);
+        let bw = (right_actions_w - bgap * 2.0) / 3.0;
         self.draw_button(c, RectF::new(bx, top.y + dp(14.0, s), bw, dp(28.0, s)), "Copy SHA-256", &HitAction::CopyText(pe.sha256.clone(), "SHA-256 copied".into()), None);
-        self.draw_button(c, RectF::new(bx + bw + dp(8.0, s), top.y + dp(14.0, s), bw, dp(28.0, s)), "VirusTotal", &HitAction::OpenVirusTotal(pe.sha256.clone()), Some(theme::ACCENT_CYAN));
+        self.draw_button(c, RectF::new(bx + bw + bgap, top.y + dp(14.0, s), bw, dp(28.0, s)), "Copy Imphash", &HitAction::CopyText(pe.imphash.clone(), "Imphash copied".into()), None);
+        self.draw_button(c, RectF::new(bx + (bw + bgap) * 2.0, top.y + dp(14.0, s), bw, dp(28.0, s)), "VirusTotal", &HitAction::OpenVirusTotal(pe.sha256.clone()), Some(theme::ACCENT_CYAN));
 
         let ov_txt = if pe.overlay_bytes > 0 { format!("{} KB", pe.overlay_bytes / 1024) } else { "None".into() };
+        let exp_txt = if pe.export_count > 0 && !pe.export_name.is_empty() {
+            format!("{} exp ({})", pe.export_count, pe.export_name)
+        } else if pe.export_count > 0 {
+            format!("{} exp", pe.export_count)
+        } else {
+            "0 exp".into()
+        };
         let meta = format!(
-            "Arch: {}  •  {}  •  {} KB  •  Entropy: {:.2}  •  Overlay: {}  •  Imports: {}/{}  •  Trust: {} {}",
-            pe.arch, pe.subsystem, pe.file_size / 1024, pe.overall_entropy, ov_txt, pe.imported_dll_count, pe.imported_api_count,
-            pe.signature.status.label(),
-            if pe.signature.signer.is_empty() { String::new() } else { format!("({})", pe.signature.signer) }
+            "{}{}  •  {}  •  {} KB  •  Built {}  •  Ent {:.2}  •  Ov {}  •  Imp {}/{}  •  {}  •  {}",
+            pe.arch, if pe.is_dll { " DLL" } else { "" }, pe.subsystem, pe.file_size / 1024, pe.compile_utc, pe.overall_entropy, ov_txt, pe.imported_dll_count, pe.imported_api_count,
+            exp_txt,
+            if pe.signature.signer.is_empty() { pe.signature.status.label().to_string() } else { format!("{} ({})", pe.signature.status.label(), pe.signature.signer) }
         );
         c.draw_text(&meta, RectF::new(top.x + p, top.y + dp(56.0, s), top.width - p * 2.0, dp(18.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::ACCENT_CYAN);
-        c.draw_text(&format!("SHA-256: {}   |   MD5: {}", pe.sha256, pe.md5), RectF::new(top.x + p, top.y + dp(78.0, s), top.width - p * 2.0, dp(18.0, s)), self.fonts.mono_small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
+        let imp_disp = if pe.imphash.is_empty() { "N/A" } else { &pe.imphash };
+        c.draw_text(&format!("SHA-256: {}   |   Imphash: {}   |   MD5: {}", pe.sha256, imp_disp, pe.md5), RectF::new(top.x + p, top.y + dp(78.0, s), top.width - p * 2.0, dp(18.0, s)), self.fonts.mono_small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
 
         let mut mx = top.x + p;
         let my = top.y + dp(106.0, s);
@@ -2230,6 +2286,7 @@ impl AppState {
         iy += dp(20.0, s);
 
         let mut iocs: Vec<(&str, &str, u32)> = Vec::new();
+        if !pe.pdb_path.is_empty() { iocs.push(("PDB", pe.pdb_path.as_str(), theme::ACCENT_INDIGO)); }
         for r in pe.rule_hits.iter().take(3) { iocs.push(("RULE", r.as_str(), theme::ACCENT_CRIMSON)); }
         for u in pe.ioc_urls.iter().take(4) { iocs.push(("URL", u.as_str(), theme::ACCENT_CYAN)); }
         for ip in pe.ioc_ips.iter().take(4) { iocs.push(("IPv4", ip.as_str(), theme::ACCENT_ORANGE)); }
@@ -2263,18 +2320,28 @@ impl AppState {
         bx += dp(134.0, s);
         self.draw_button(c, RectF::new(bx, bar_y, dp(120.0, s), btn_h), "Scan Folder...", &HitAction::ScanFolderDialog, None);
         bx += dp(128.0, s);
-        self.draw_button(c, RectF::new(bx, bar_y, dp(140.0, s), btn_h), "Load IOCs (.txt)...", &HitAction::LoadCustomIocs, Some(theme::ACCENT_CYAN));
+        self.draw_button(c, RectF::new(bx, bar_y, dp(140.0, s), btn_h), "Load IOCs...", &HitAction::LoadCustomIocs, Some(theme::ACCENT_CYAN));
         bx += dp(152.0, s);
 
         let info_txt = if self.scanning_ioc {
-            "Scanning files against DFIR ruleset, embedded PE stubs, entropy & custom IOCs...".into()
+            "Scanning...".into()
         } else if let Some(sum) = &self.ioc_summary {
             format!(
-                "{} rules + {} custom IOCs  •  Scanned {} files in {} ms  •  {} hit(s)  ({})",
-                BUILTIN_RULES.len(), sum.custom_ioc_count, sum.files_scanned, sum.duration_ms, sum.hits.len(), sum.scanned_root
+                "{} hit(s) in {} files{}  •  {} rules, {} custom  •  {} ms  •  {}",
+                sum.hits.len(),
+                sum.files_scanned,
+                if sum.files_skipped > 0 {
+                    format!(" ({} too large or unreadable)", sum.files_skipped)
+                } else {
+                    String::new()
+                },
+                BUILTIN_RULES.len(),
+                sum.custom_ioc_count,
+                sum.duration_ms,
+                sum.scanned_root
             )
         } else {
-            format!("{} built-in DFIR rules loaded — click Scan Hotspots or Scan Folder...", BUILTIN_RULES.len())
+            format!("{} built-in rules. Pick a scan to start", BUILTIN_RULES.len())
         };
         c.draw_text(&info_txt, RectF::new(bx, bar_y, (m.body.right() - pad - bx).max(60.0), btn_h), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
 
@@ -2481,45 +2548,6 @@ impl AppState {
 
     // ---------- Input & Context Menu ----------
 
-    fn show_item_context_menu(&mut self, path: &str, sha256: &str, client_x: i32, client_y: i32) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() { return; }
-            if !path.is_empty() {
-                let s = to_wide("Inspect in PE Forensics Lab");
-                AppendMenuW(menu, MF_STRING, CMD_INSPECT_PE as usize, s.as_ptr());
-            }
-            if sha256.len() == 64 {
-                let s = to_wide("Open SHA-256 on VirusTotal");
-                AppendMenuW(menu, MF_STRING, CMD_VIRUSTOTAL as usize, s.as_ptr());
-                let sc = to_wide("Copy SHA-256 Hash");
-                AppendMenuW(menu, MF_STRING, CMD_COPY_SHA as usize, sc.as_ptr());
-            }
-            if !path.is_empty() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                let sr = to_wide("Reveal Binary in Explorer");
-                AppendMenuW(menu, MF_STRING, CMD_REVEAL as usize, sr.as_ptr());
-            }
-
-            let mut pt = POINT { x: client_x, y: client_y };
-            ClientToScreen(self.hwnd, &mut pt);
-            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, null());
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_INSPECT_PE => self.start_pe_analysis(path.to_string(), true),
-                CMD_VIRUSTOTAL => open_url(self.hwnd, &format!("https://www.virustotal.com/gui/file/{}", sha256)),
-                CMD_COPY_SHA => {
-                    copy_to_clipboard(self.hwnd, sha256);
-                    self.set_toast("Copied SHA-256 hash to clipboard".into(), theme::ACCENT_CYAN);
-                    self.invalidate();
-                }
-                CMD_REVEAL => reveal_in_explorer(self.hwnd, path),
-                _ => {}
-            }
-        }
-    }
-
     fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
         for (i, z) in self.hit_zones.iter().enumerate().rev() {
             if z.rect.contains(x, y) { return Some(i); }
@@ -2528,6 +2556,7 @@ impl AppState {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = Some((x, y));
         let mut tme = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
@@ -2543,9 +2572,7 @@ impl AppState {
             self.invalidate();
             return;
         }
-        let nz = self.hit_test(x, y);
-        if nz != self.hovered_zone {
-            self.hovered_zone = nz;
+        if self.update_hovered_zone() {
             self.invalidate();
         }
     }
@@ -2555,11 +2582,9 @@ impl AppState {
             let act = self.hit_zones[zi].action.clone();
             if act != HitAction::SearchBox && self.search_focused { self.search_focused = false; }
             match act {
-                HitAction::OpenPeDialog => {
-                    if let Some(p) = open_binary_dialog(self.hwnd) { self.start_pe_analysis(p, true); }
-                }
+                HitAction::OpenPeDialog => self.deferred = Some(Deferred::OpenPe),
                 HitAction::Rescan => self.start_triage_scan(),
-                HitAction::Export => self.action_export(),
+                HitAction::Export => self.deferred = Some(Deferred::Export),
                 HitAction::SearchBox => {
                     self.search_focused = true;
                     self.anim_started = Instant::now();
@@ -2582,35 +2607,15 @@ impl AppState {
                 HitAction::MemRow(i) => { self.selected_mem = Some(i); self.invalidate(); }
                 HitAction::ArtRow(i) => { self.selected_art = Some(i); self.invalidate(); }
                 HitAction::IocRow(i) => { self.selected_ioc = Some(i); self.invalidate(); }
-                HitAction::ScanHotspots => {
-                    self.start_ioc_scan(default_hotspot_paths(), "User Hotspots (Downloads / Desktop / Startup / Temp)".into());
-                }
-                HitAction::ScanFolderDialog => {
-                    if let Some(dir) = browse_for_folder(self.hwnd, "Select Folder to Scan for DFIR Threat Rules & IOCs") {
-                        self.start_ioc_scan(vec![PathBuf::from(&dir)], dir);
-                    }
-                }
-                HitAction::LoadCustomIocs => {
-                    if let Some(f) = open_ioc_file_dialog(self.hwnd) {
-                        match CustomIocSet::load_from_file(&f) {
-                            Ok(set) => {
-                                let n = set.total_count();
-                                self.custom_iocs = set;
-                                self.set_toast(format!("Loaded {} custom IOC hashes/patterns", n), theme::ACCENT_EMERALD);
-                            }
-                            Err(e) => self.set_toast(format!("Failed to load IOC list: {}", e), theme::ACCENT_CRIMSON),
-                        }
-                        self.invalidate();
-                    }
-                }
+                HitAction::ScanHotspots => self.scan_hotspots(),
+                HitAction::ScanFolderDialog => self.deferred = Some(Deferred::ScanFolder),
+                HitAction::LoadCustomIocs => self.deferred = Some(Deferred::LoadIocs),
                 HitAction::InspectPePath(p) => {
                     if !p.is_empty() { self.start_pe_analysis(p, true); }
                 }
                 HitAction::OpenVirusTotal(sha) => {
                     if sha.len() == 64 {
-                        open_url(self.hwnd, &format!("https://www.virustotal.com/gui/file/{}", sha));
-                        self.set_toast("Opened SHA-256 lookup on VirusTotal".into(), theme::ACCENT_CYAN);
-                        self.invalidate();
+                        self.deferred = Some(Deferred::OpenUrl(virustotal_url(&sha)));
                     }
                 }
                 HitAction::CopyText(txt, msg) => {
@@ -2620,10 +2625,12 @@ impl AppState {
                     }
                 }
                 HitAction::RevealPath(p) => {
-                    if !p.is_empty() { reveal_in_explorer(self.hwnd, &p); }
+                    if !p.is_empty() { self.deferred = Some(Deferred::Reveal(p)); }
                 }
                 HitAction::ScrollbarTrack => {
                     if self.scroll_info.max_scroll > 0.5 {
+                        // Keep receiving moves while the button is down, even outside the window
+                        unsafe { SetCapture(self.hwnd); }
                         if self.scroll_info.thumb.contains(x, y) {
                             self.dragging_scroll = true;
                             self.drag_scroll_offset = y - self.scroll_info.thumb.y;
@@ -2664,38 +2671,46 @@ impl AppState {
                         self.start_pe_analysis(p, true);
                     }
                 }
+                // Windows reports the second of two quick clicks as a double-click
+                HitAction::ScrollbarTrack | HitAction::SearchBox => self.on_left_down(x, y),
                 _ => {}
             }
         }
     }
 
-    fn on_right_up(&mut self, x: i32, y: i32) {
-        if let Some(zi) = self.hit_test(x as f32, y as f32) {
-            match self.hit_zones[zi].action.clone() {
-                HitAction::PersistRow(i) => {
-                    self.selected_persist = Some(i);
-                    self.invalidate();
-                    if let Some((p, sha)) = self.report.as_ref().and_then(|r| r.persistence.get(i)).map(|x| (x.resolved_path.clone(), x.sha256.clone())) {
-                        self.show_item_context_menu(&p, &sha, x, y);
-                    }
-                }
-                HitAction::ProcessRow(i) => {
-                    self.selected_proc = Some(i);
-                    self.invalidate();
-                    if let Some((p, sha)) = self.report.as_ref().and_then(|r| r.processes.get(i)).map(|x| (x.exe_path.clone(), x.sha256.clone())) {
-                        self.show_item_context_menu(&p, &sha, x, y);
-                    }
-                }
-                HitAction::MemRow(i) => {
-                    self.selected_mem = Some(i);
-                    self.invalidate();
-                    if let Some(p) = self.report.as_ref().and_then(|r| r.memory_findings.get(i)).map(|x| x.detail_path.clone()) {
-                        self.show_item_context_menu(&p, "", x, y);
-                    }
-                }
-                _ => {}
-            }
+    fn on_left_up(&mut self) {
+        if self.dragging_scroll {
+            self.dragging_scroll = false;
+            unsafe { ReleaseCapture(); }
+            self.invalidate();
         }
+    }
+
+    fn on_right_up(&mut self, x: i32, y: i32) {
+        let Some(zi) = self.hit_test(x as f32, y as f32) else { return; };
+        let Some(rep) = self.report.clone() else { return; };
+        let (path, sha256) = match self.hit_zones[zi].action {
+            HitAction::PersistRow(i) => {
+                let Some(p) = rep.persistence.get(i) else { return; };
+                self.selected_persist = Some(i);
+                (p.resolved_path.clone(), p.sha256.clone())
+            }
+            HitAction::ProcessRow(i) => {
+                let Some(p) = rep.processes.get(i) else { return; };
+                self.selected_proc = Some(i);
+                (p.exe_path.clone(), p.sha256.clone())
+            }
+            HitAction::MemRow(i) => {
+                let Some(finding) = rep.memory_findings.get(i) else { return; };
+                self.selected_mem = Some(i);
+                (finding.detail_path.clone(), String::new())
+            }
+            _ => return,
+        };
+        if !path.is_empty() {
+            self.deferred = Some(Deferred::FileMenu { path, sha256, x, y });
+        }
+        self.invalidate();
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
@@ -2800,8 +2815,7 @@ impl AppState {
     }
 
     fn on_set_cursor(&self) -> bool {
-        let cur = if let Some(zi) = self.hovered_zone {
-            let z = &self.hit_zones[zi];
+        let cur = if let Some(z) = &self.hovered_zone {
             if z.ibeam { IDC_IBEAM } else if z.pointer { IDC_HAND } else { IDC_ARROW }
         } else {
             IDC_ARROW
@@ -2842,7 +2856,118 @@ struct CreateStructPrefix {
     lp_create_params: *mut std::ffi::c_void,
 }
 
+fn virustotal_url(sha256: &str) -> String {
+    format!("https://www.virustotal.com/gui/file/{}", sha256)
+}
+
 pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let result = handle_message(hwnd, msg, wparam, lparam);
+    run_deferred(hwnd);
+    result
+}
+
+/// Borrows the window's state for one short step. Never hold the result across a modal call.
+unsafe fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() { None } else { Some(f(&mut *ptr)) }
+}
+
+unsafe fn toast(hwnd: HWND, message: String, color: u32) {
+    with_state(hwnd, |s| {
+        s.set_toast(message, color);
+        s.invalidate();
+    });
+}
+
+unsafe fn run_deferred(hwnd: HWND) {
+    let Some(action) = with_state(hwnd, |s| s.deferred.take()).flatten() else { return; };
+    match action {
+        Deferred::OpenUrl(url) => open_url(hwnd, &url),
+        Deferred::Reveal(path) => reveal_in_explorer(hwnd, &path),
+        Deferred::OpenPe => {
+            if let Some(path) = open_binary_dialog(hwnd) {
+                with_state(hwnd, |s| s.start_pe_analysis(path, true));
+            }
+        }
+        Deferred::ScanFolder => {
+            if let Some(dir) = browse_for_folder(hwnd, "Select a folder to scan") {
+                with_state(hwnd, |s| s.start_ioc_scan(vec![PathBuf::from(&dir)], dir));
+            }
+        }
+        Deferred::Export => export_report(hwnd),
+        Deferred::LoadIocs => load_iocs(hwnd),
+        Deferred::FileMenu { path, sha256, x, y } => show_file_menu(hwnd, &path, &sha256, x, y),
+    }
+}
+
+unsafe fn export_report(hwnd: HWND) {
+    let Some(report) = with_state(hwnd, |s| s.report.clone()).flatten() else {
+        toast(hwnd, "Nothing to export until the check finishes".into(), theme::ACCENT_AMBER);
+        return;
+    };
+    let name = format!("aegistriage_{}.json", report.host_name.to_ascii_lowercase());
+    let Some(path) = save_report_dialog(hwnd, &name) else { return; };
+    match report.export_report(&path) {
+        Ok(()) => toast(hwnd, format!("Exported report to {}", path), theme::ACCENT_EMERALD),
+        Err(e) => toast(hwnd, format!("Export failed: {}", e), theme::ACCENT_CRIMSON),
+    }
+}
+
+unsafe fn load_iocs(hwnd: HWND) {
+    let Some(path) = open_ioc_file_dialog(hwnd) else { return; };
+    match CustomIocSet::load_from_file(&path) {
+        Ok(set) => {
+            let mut message = format!("Loaded {} hashes and patterns", set.total_count());
+            if set.unsupported > 0 {
+                message.push_str(&format!(
+                    ". Skipped {} (only SHA-256, text and plain hex strings of 5+ characters work)",
+                    set.unsupported
+                ));
+            }
+            let color = if set.total_count() > 0 { theme::ACCENT_EMERALD } else { theme::ACCENT_AMBER };
+            with_state(hwnd, |s| s.custom_iocs = set);
+            toast(hwnd, message, color);
+        }
+        Err(e) => toast(hwnd, format!("Could not load the list: {}", e), theme::ACCENT_CRIMSON),
+    }
+}
+
+unsafe fn show_file_menu(hwnd: HWND, path: &str, sha256: &str, x: i32, y: i32) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() { return; }
+    let add = |id: i32, label: &str| {
+        let text = to_wide(label);
+        AppendMenuW(menu, MF_STRING, id as usize, text.as_ptr());
+    };
+    add(CMD_INSPECT_PE, "Inspect This File");
+    if sha256.len() == 64 {
+        add(CMD_VIRUSTOTAL, "Look Up SHA-256 on VirusTotal");
+        add(CMD_COPY_SHA, "Copy SHA-256");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    add(CMD_REVEAL, "Reveal in Explorer");
+
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(menu);
+
+    match cmd {
+        CMD_INSPECT_PE => {
+            with_state(hwnd, |s| s.start_pe_analysis(path.to_string(), true));
+        }
+        CMD_VIRUSTOTAL => open_url(hwnd, &virustotal_url(sha256)),
+        CMD_COPY_SHA => {
+            if copy_to_clipboard(hwnd, sha256) {
+                toast(hwnd, "Copied SHA-256".into(), theme::ACCENT_CYAN);
+            }
+        }
+        CMD_REVEAL => reveal_in_explorer(hwnd, path),
+        _ => {}
+    }
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let cs = lparam as *const CreateStructPrefix;
         if !cs.is_null() {
@@ -2891,9 +3016,9 @@ pub unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
         WM_APP_IOC_DONE => { state.on_ioc_done(); 0 }
         WM_TIMER => { state.on_timer(); 0 }
         WM_MOUSEMOVE => { state.on_mouse_move(loword(lparam) as f32, hiword(lparam) as f32); 0 }
-        WM_MOUSELEAVE => { state.hovered_zone = None; state.dragging_scroll = false; state.invalidate(); 0 }
+        WM_MOUSELEAVE => { state.mouse = None; state.hovered_zone = None; state.invalidate(); 0 }
         WM_LBUTTONDOWN => { state.on_left_down(loword(lparam) as f32, hiword(lparam) as f32); 0 }
-        WM_LBUTTONUP => { state.dragging_scroll = false; 0 }
+        WM_LBUTTONUP => { state.on_left_up(); 0 }
         WM_LBUTTONDBLCLK => { state.on_left_dblclk(loword(lparam) as f32, hiword(lparam) as f32); 0 }
         WM_RBUTTONUP => { state.on_right_up(loword(lparam) as i32, hiword(lparam) as i32); 0 }
         WM_MOUSEWHEEL => { state.on_mouse_wheel(hiword_wparam(wparam)); 0 }

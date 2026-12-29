@@ -6,12 +6,14 @@ use std::ptr::null_mut;
 use std::time::Instant;
 
 use crate::artifacts::{collect_deep_artifacts, ArtifactEntry};
+use crate::cmdline::{launch_target, powershell_use, resolve_executable_path, PowerShellUse};
 use crate::crypto::{sha256_file, verify_authenticode, SignatureInfo, TrustStatus};
 use crate::evtlog::{hunt_event_logs, EventAlert};
 use crate::memhunt::{hunt_memory_and_modules, MemoryFinding};
+use crate::redact::{Redactor, FAKE_HOST};
 use crate::theme;
 use crate::win32::{
-    expand_env_string, reg_enum_string_values, reg_enum_subkeys, reg_read_dword, reg_read_string,
+    reg_enum_string_values, reg_enum_subkeys, reg_read_dword, reg_read_string,
     CloseHandle, CreateToolhelp32Snapshot, GetExtendedTcpTable, OpenProcess, Process32FirstW,
     Process32NextW, QueryFullProcessImageNameW, AF_INET, AF_INET6, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, INVALID_HANDLE_VALUE, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -80,6 +82,7 @@ pub struct PersistenceEntry {
 pub struct ProcessHuntEntry {
     pub pid: u32,
     pub ppid: u32,
+    pub parent_name: String,
     pub name: String,
     pub exe_path: String,
     pub signature: SignatureInfo,
@@ -96,6 +99,8 @@ pub struct TriageReport {
     pub duration_ms: u64,
     pub posture_score: u32,
     pub posture_checks: Vec<PostureCheck>,
+    /// What this run could not look at. Listed with the results so gaps don't read as "clean".
+    pub coverage_gaps: Vec<PostureCheck>,
     pub persistence: Vec<PersistenceEntry>,
     pub processes: Vec<ProcessHuntEntry>,
     pub event_alerts: Vec<EventAlert>,
@@ -108,47 +113,25 @@ pub struct TriageReport {
 }
 
 impl TriageReport {
-    /// Scrubs hostnames, usernames, user profile paths, personal download filenames,
-    /// custom local directory names, and public peer IPs for safe screenshot / report sharing.
+    /// Replaces names, user folders, public addresses and custom folder names for safe sharing.
     pub fn redact_pii(&mut self) {
-        let real_host = self.host_name.clone();
-        let real_user = std::env::var("USERNAME").unwrap_or_default();
-        let real_domain = std::env::var("USERDOMAIN").unwrap_or_default();
-        let real_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let redactor = Redactor::from_environment();
+        let scrub = |s: &mut String| *s = redactor.text(s);
 
-        let scrub = |s: &str| -> String {
-            let mut out = s.to_string();
-            if !real_profile.is_empty() {
-                out = replace_ci(&out, &real_profile, r"C:\Users\analyst");
-            }
-            if !real_user.is_empty() && real_user.len() >= 3 {
-                out = replace_ci(&out, &real_user, "analyst");
-            }
-            if !real_host.is_empty() && real_host.len() >= 3 {
-                out = replace_ci(&out, &real_host, "WIN-DFIR-01");
-            }
-            if !real_domain.is_empty() && real_domain.len() >= 3 && !real_domain.eq_ignore_ascii_case("nt authority") {
-                out = replace_ci(&out, &real_domain, "CORP");
-            }
-            out
-        };
-
-        self.host_name = "WIN-DFIR-01".into();
+        self.host_name = FAKE_HOST.into();
 
         for ev in &mut self.event_alerts {
-            ev.title = scrub(&ev.title);
-            ev.summary = scrub(&ev.summary);
-            ev.raw_excerpt = scrub(&ev.raw_excerpt);
+            scrub(&mut ev.title);
+            scrub(&mut ev.summary);
+            scrub(&mut ev.raw_excerpt);
         }
 
         let mut custom_idx = 0usize;
         for p in &mut self.persistence {
-            p.raw_command = scrub(&p.raw_command);
-            p.resolved_path = scrub(&p.resolved_path);
-            let is_non_std_xampp = p.resolved_path.to_ascii_lowercase().starts_with(r"c:\xampp\")
-                && !p.name.to_ascii_lowercase().starts_with("apache")
-                && !p.name.to_ascii_lowercase().starts_with("mysql");
-            if is_custom_root_path(&p.resolved_path) || is_non_std_xampp {
+            for field in [&mut p.location, &mut p.name, &mut p.raw_command, &mut p.resolved_path, &mut p.reason] {
+                scrub(field);
+            }
+            if is_custom_root_path(&p.resolved_path) {
                 custom_idx += 1;
                 p.name = format!("CustomService_{:02}", custom_idx);
                 p.resolved_path = format!(r"C:\Apps\svc_{:02}\service_host.exe", custom_idx);
@@ -158,25 +141,21 @@ impl TriageReport {
 
         let mut proc_idx = 0usize;
         for pr in &mut self.processes {
-            pr.exe_path = scrub(&pr.exe_path);
+            scrub(&mut pr.parent_name);
+            scrub(&mut pr.exe_path);
+            scrub(&mut pr.reason);
+            pr.external_peers.iter_mut().for_each(scrub);
             if is_custom_root_path(&pr.exe_path) {
                 proc_idx += 1;
                 pr.name = format!("local_worker_{:02}.exe", proc_idx);
                 pr.exe_path = format!(r"C:\Apps\worker_{:02}\{}", proc_idx, pr.name);
             }
-            for (i, peer) in pr.external_peers.iter_mut().enumerate() {
-                if let Some((ip, port)) = peer.rsplit_once(':') {
-                    if is_public_ipv4_str(ip) {
-                        *peer = format!("198.51.100.{}:{}", ((i * 11 + 15) % 230) + 10, port);
-                    }
-                }
-            }
         }
 
         let mut mem_idx = 0usize;
         for mf in &mut self.memory_findings {
-            mf.detail_path = scrub(&mf.detail_path);
-            mf.reason = scrub(&mf.reason);
+            scrub(&mut mf.detail_path);
+            scrub(&mut mf.reason);
             if is_custom_root_path(&mf.detail_path) {
                 mem_idx += 1;
                 mf.process_name = format!("local_service_{:02}.exe", mem_idx);
@@ -186,10 +165,28 @@ impl TriageReport {
 
         let mut ads_idx = 0usize;
         let mut task_idx = 0usize;
+        let mut admin_idx = 0usize;
+        let mut fw_idx = 0usize;
         for art in &mut self.artifacts {
-            art.name = scrub(&art.name);
-            art.target = scrub(&art.target);
-            art.detail = scrub(&art.detail);
+            scrub(&mut art.name);
+            scrub(&mut art.target);
+            scrub(&mut art.detail);
+            if art.kind == "Local Admin" {
+                let acct = art.name.rsplit('\\').next().unwrap_or(&art.name);
+                if acct.eq_ignore_ascii_case("administrator") {
+                    art.name = format!(r"{}\Administrator", FAKE_HOST);
+                } else if acct.eq_ignore_ascii_case("domain admins") {
+                    art.name = r"CORP\Domain Admins".into();
+                } else {
+                    admin_idx += 1;
+                    art.name = format!(r"{}\local_admin_{:02}", FAKE_HOST, admin_idx);
+                }
+            }
+            if art.kind == "Firewall" && is_custom_root_path(&art.target) {
+                fw_idx += 1;
+                art.name = format!("LocalAppRule_{:02}", fw_idx);
+                art.target = format!(r"C:\Apps\svc_{:02}\service.exe", fw_idx);
+            }
             if art.kind == "Scheduled Task" {
                 let dlow = art.detail.to_ascii_lowercase();
                 let nlow = art.name.to_ascii_lowercase();
@@ -203,7 +200,7 @@ impl TriageReport {
                     task_idx += 1;
                     art.name = format!(r"\LocalMaintenanceTask_{:02}", task_idx);
                     art.target = format!(r"C:\Apps\tasks\worker_{:02}.exe", task_idx);
-                    art.detail = format!(r"Exec: C:\Apps\tasks\worker_{:02}.exe --sync", task_idx);
+                    art.detail = format!(r"Runs: C:\Apps\tasks\worker_{:02}.exe --sync", task_idx);
                 }
             }
             if art.kind == "NTFS ADS" {
@@ -234,8 +231,9 @@ impl TriageReport {
         let is_csv = out_path.to_ascii_lowercase().ends_with(".csv");
 
         if is_csv {
-            writeln!(w, "Source,Severity,MITRE,Name,Target,Signature,Signer,SHA256,Detail")?;
-            for c in &self.posture_checks {
+            // The BOM makes Excel read accented text as UTF-8.
+            writeln!(w, "\u{FEFF}Source,Severity,MITRE,Name,Target,Signature,Signer,SHA256,Detail")?;
+            for c in self.coverage_gaps.iter().chain(&self.posture_checks) {
                 writeln!(
                     w,
                     "Posture,{},{},{},{},N/A,N/A,,{}",
@@ -301,12 +299,20 @@ impl TriageReport {
             }
         } else {
             writeln!(w, "{{")?;
-            writeln!(w, "  \"tool\": \"AegisTriage 2.0 Elite DFIR\",")?;
+            writeln!(w, "  \"tool\": \"AegisTriage\",")?;
+            writeln!(w, "  \"version\": \"{}\",", env!("CARGO_PKG_VERSION"))?;
             writeln!(w, "  \"host\": {},", json_esc(&self.host_name))?;
             writeln!(w, "  \"scan_duration_ms\": {},", self.duration_ms)?;
             writeln!(w, "  \"posture_score\": {},", self.posture_score)?;
             writeln!(w, "  \"summary\": {{\"critical\": {}, \"high\": {}, \"medium\": {}, \"pass\": {}}},",
                 self.count_critical, self.count_high, self.count_medium, self.count_pass)?;
+
+            let gaps: Vec<String> = self
+                .coverage_gaps
+                .iter()
+                .map(|g| json_esc(&format!("{}: {}", g.title, g.detail)))
+                .collect();
+            writeln!(w, "  \"coverage_gaps\": [{}],", gaps.join(", "))?;
 
             writeln!(w, "  \"posture_checks\": [")?;
             for (i, c) in self.posture_checks.iter().enumerate() {
@@ -338,10 +344,12 @@ impl TriageReport {
                 let comma = if i + 1 < self.processes.len() { "," } else { "" };
                 writeln!(
                     w,
-                    "    {{\"pid\": {}, \"ppid\": {}, \"name\": {}, \"path\": {}, \"trust\": {}, \"signer\": {}, \"sha256\": {}, \"external_peers\": {}, \"severity\": {}, \"mitre\": {}, \"reason\": {}}}{}",
-                    pr.pid, pr.ppid, json_esc(&pr.name), json_esc(&pr.exe_path),
+                    "    {{\"pid\": {}, \"ppid\": {}, \"parent_name\": {}, \"name\": {}, \"path\": {}, \"trust\": {}, \"signer\": {}, \"sha256\": {}, \"external_peers\": {}, \"peers\": [{}], \"severity\": {}, \"mitre\": {}, \"reason\": {}}}{}",
+                    pr.pid, pr.ppid, json_esc(&pr.parent_name), json_esc(&pr.name), json_esc(&pr.exe_path),
                     json_esc(pr.signature.status.label()), json_esc(&pr.signature.signer),
-                    json_esc(&pr.sha256), pr.external_peers.len(), json_esc(pr.severity.label()),
+                    json_esc(&pr.sha256), pr.external_peers.len(),
+                    pr.external_peers.iter().map(|p| json_esc(p)).collect::<Vec<_>>().join(", "),
+                    json_esc(pr.severity.label()),
                     json_esc(pr.mitre), json_esc(&pr.reason), comma
                 )?;
             }
@@ -389,20 +397,21 @@ impl TriageReport {
     }
 }
 
-/// Runs the complete DFIR Triage Audit synchronously (called from background thread or CLI `--export-json`).
+/// Runs every check. Takes a few seconds, so the UI calls it from a worker thread.
 pub fn run_full_triage() -> TriageReport {
     let started = Instant::now();
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| String::from("WINDOWS-HOST"));
 
-    // Cache Authenticode + SHA-256 by normalized lowercase path so duplicate svchost/service binaries are verified ONCE!
+    // Many entries point at the same file (svchost.exe, for one); verify and hash each file once
     let mut file_cache: HashMap<String, (SignatureInfo, String)> = HashMap::with_capacity(256);
 
     let posture_checks = collect_posture_checks();
     let persistence = collect_persistence(&mut file_cache);
     let processes = collect_process_hunt(&mut file_cache);
-    let event_alerts = hunt_event_logs();
-    let memory_findings = hunt_memory_and_modules(&mut file_cache);
+    let (event_alerts, unreadable_logs) = hunt_event_logs();
+    let (memory_findings, denied_processes) = hunt_memory_and_modules(&mut file_cache);
     let artifacts = collect_deep_artifacts();
+    let coverage_gaps = describe_coverage_gaps(&unreadable_logs, denied_processes);
 
     // Compute Hardening Score (0–100) from real posture checks
     let total_checks = posture_checks.len().max(1);
@@ -418,66 +427,28 @@ pub fn run_full_triage() -> TriageReport {
     }
     let posture_score = (score_acc / total_checks as f32).round().clamp(0.0, 100.0) as u32;
 
-    let mut count_critical = 0;
-    let mut count_high = 0;
-    let mut count_medium = 0;
-    let mut count_pass = 0;
-
-    for c in &posture_checks {
-        match c.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            Severity::Pass => count_pass += 1,
-            Severity::Low => {}
-        }
-    }
-    for p in &persistence {
-        match p.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            _ => {}
-        }
-    }
-    for pr in &processes {
-        match pr.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            _ => {}
-        }
-    }
-    for ev in &event_alerts {
-        match ev.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            _ => {}
-        }
-    }
-    for mf in &memory_findings {
-        match mf.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            _ => {}
-        }
-    }
-    for art in &artifacts {
-        match art.severity {
-            Severity::Critical => count_critical += 1,
-            Severity::High => count_high += 1,
-            Severity::Medium => count_medium += 1,
-            _ => {}
-        }
-    }
+    let severities: Vec<Severity> = posture_checks
+        .iter()
+        .map(|x| x.severity)
+        .chain(persistence.iter().map(|x| x.severity))
+        .chain(processes.iter().map(|x| x.severity))
+        .chain(event_alerts.iter().map(|x| x.severity))
+        .chain(memory_findings.iter().map(|x| x.severity))
+        .chain(artifacts.iter().map(|x| x.severity))
+        .collect();
+    let count = |wanted| severities.iter().filter(|&&s| s == wanted).count();
+    let count_critical = count(Severity::Critical);
+    let count_high = count(Severity::High);
+    let count_medium = count(Severity::Medium);
+    // Only hardening checks can "pass"; elsewhere it just means nothing stood out
+    let count_pass = posture_checks.iter().filter(|c| c.severity == Severity::Pass).count();
 
     TriageReport {
         host_name,
         duration_ms: started.elapsed().as_millis() as u64,
         posture_score,
         posture_checks,
+        coverage_gaps,
         persistence,
         processes,
         event_alerts,
@@ -488,6 +459,35 @@ pub fn run_full_triage() -> TriageReport {
         count_medium,
         count_pass,
     }
+}
+
+fn describe_coverage_gaps(unreadable_logs: &[&str], denied_processes: usize) -> Vec<PostureCheck> {
+    let gap = |id, title, detail| PostureCheck {
+        id,
+        category: "Coverage",
+        title,
+        status_text: "NOT CHECKED".into(),
+        severity: Severity::Low,
+        mitre: "—",
+        detail,
+        remediation: "Run AegisTriage as administrator to include this",
+    };
+    let mut gaps = Vec::new();
+    if !unreadable_logs.is_empty() {
+        gaps.push(gap(
+            "GAP-01",
+            "Event logs",
+            format!("Could not open: {}. No events are reported from there", unreadable_logs.join(", ")),
+        ));
+    }
+    if denied_processes > 0 {
+        gaps.push(gap(
+            "GAP-02",
+            "Process memory",
+            format!("Windows denied access to {} process(es), so their memory was not searched", denied_processes),
+        ));
+    }
+    gaps
 }
 
 fn inspect_file_cached(
@@ -524,26 +524,16 @@ fn collect_posture_checks() -> Vec<PostureCheck> {
     let mut checks = Vec::with_capacity(12);
 
     // 1. Windows Defender Real-Time Protection
-    let rtp_disabled = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection",
-        "DisableRealtimeMonitoring",
-    )
-    .or_else(|| {
-        reg_read_dword(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection",
-            "DisableRealtimeMonitoring",
-        )
-    })
-    .unwrap_or(0);
-    let defender_disabled = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SOFTWARE\Policies\Microsoft\Windows Defender",
-        "DisableAntiSpyware",
-    )
-    .unwrap_or(0);
-    checks.push(if rtp_disabled == 1 || defender_disabled == 1 {
+    let flag_set = |key: &str, value: &str| reg_read_dword(HKEY_LOCAL_MACHINE, key, value) == Some(1);
+    // Local setting and group policy both count
+    let defender_off = [
+        (r"SOFTWARE\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring"),
+        (r"SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring"),
+        (r"SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware"),
+    ]
+    .iter()
+    .any(|(key, value)| flag_set(key, value));
+    checks.push(if defender_off {
         PostureCheck {
             id: "DEF-01",
             category: "Endpoint AV",
@@ -568,24 +558,28 @@ fn collect_posture_checks() -> Vec<PostureCheck> {
     });
 
     // 2. Windows Firewall (Domain / Private / Public)
-    let fw_dom = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile",
-        "EnableFirewall",
-    )
-    .unwrap_or(1);
-    let fw_priv = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
-        "EnableFirewall",
-    )
-    .unwrap_or(1);
-    let fw_pub = reg_read_dword(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
-        "EnableFirewall",
-    )
-    .unwrap_or(1);
+    let firewall = |policy_profile: &str, local_profile: &str| {
+        // Group policy overrides the local setting
+        reg_read_dword(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"SOFTWARE\Policies\Microsoft\WindowsFirewall\{}", policy_profile),
+            "EnableFirewall",
+        )
+        .or_else(|| {
+            reg_read_dword(
+                HKEY_LOCAL_MACHINE,
+                &format!(
+                    r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\{}",
+                    local_profile
+                ),
+                "EnableFirewall",
+            )
+        })
+        .unwrap_or(1)
+    };
+    let fw_dom = firewall("DomainProfile", "DomainProfile");
+    let fw_priv = firewall("PrivateProfile", "StandardProfile");
+    let fw_pub = firewall("PublicProfile", "PublicProfile");
     let fw_disabled_count = usize::from(fw_dom == 0) + usize::from(fw_priv == 0) + usize::from(fw_pub == 0);
     checks.push(if fw_disabled_count > 0 {
         PostureCheck {
@@ -874,11 +868,12 @@ fn collect_posture_checks() -> Vec<PostureCheck> {
     });
 
     // 10. PowerShell Execution Policy
-    let ps_exec = reg_read_string(
-        HKEY_LOCAL_MACHINE,
+    let ps_exec = [
+        r"SOFTWARE\Policies\Microsoft\Windows\PowerShell", // group policy wins
         r"SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell",
-        "ExecutionPolicy",
-    )
+    ]
+    .iter()
+    .find_map(|key| reg_read_string(HKEY_LOCAL_MACHINE, key, "ExecutionPolicy"))
     .unwrap_or_else(|| String::from("Restricted (Default)"));
     let ps_weak = ps_exec.eq_ignore_ascii_case("Unrestricted") || ps_exec.eq_ignore_ascii_case("Bypass");
     checks.push(if ps_weak {
@@ -999,14 +994,19 @@ fn collect_persistence(
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKLM\\...\\Run"),
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", "HKLM\\...\\RunOnce"),
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "HKLM\\WOW64\\Run"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", "HKLM\\WOW64\\RunOnce"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", "HKLM\\...\\Policies\\Run"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run", "HKCU\\...\\Policies\\Run"),
         (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKCU\\...\\Run"),
         (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce", "HKCU\\...\\RunOnce"),
     ];
     for (root, subkey, short_loc) in run_keys {
         for (name, raw_cmd) in reg_enum_string_values(root, subkey) {
-            let resolved = resolve_executable_path(&raw_cmd);
+            let target = launch_target(&raw_cmd);
+            let resolved = target.path;
             let (sig, hash) = inspect_file_cached(&resolved, cache);
-            let (sev, mitre, reason) = evaluate_persistence_risk("Run Key", &raw_cmd, &resolved, &sig);
+            let (sev, mitre, reason) =
+                evaluate_persistence_risk("Run Key", &raw_cmd, &resolved, target.via, &sig);
             entries.push(PersistenceEntry {
                 category: "Run Key",
                 location: short_loc.to_string(),
@@ -1022,40 +1022,41 @@ fn collect_persistence(
         }
     }
 
-    // B. Winlogon Shell & Userinit (T1547.004)
-    for val_name in ["Shell", "Userinit"] {
-        if let Some(raw_cmd) = reg_read_string(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
-            val_name,
-        ) {
-            let clean_first = raw_cmd.split(',').next().unwrap_or(&raw_cmd).trim();
-            let resolved = resolve_executable_path(clean_first);
-            let (sig, hash) = inspect_file_cached(&resolved, cache);
-            let low = raw_cmd.to_ascii_lowercase();
-            let standard = (val_name == "Shell" && low.trim() == "explorer.exe")
-                || (val_name == "Userinit"
-                    && low.trim().trim_end_matches(',') == r"c:\windows\system32\userinit.exe");
-            let (sev, reason) = if !standard {
-                (
-                    Severity::High,
-                    format!("Non-standard Winlogon {} value detected — verify legitimacy", val_name),
-                )
-            } else {
-                (Severity::Pass, format!("Default Windows Winlogon {}", val_name))
+    // B. Winlogon Shell & Userinit (T1547.004). Both hold a comma-separated list, and malware appends
+    // itself after the legitimate program, so every item gets its own entry.
+    let winlogon = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    for (root, location) in [
+        (HKEY_LOCAL_MACHINE, "HKLM\\...\\Winlogon"),
+        (HKEY_CURRENT_USER, "HKCU\\...\\Winlogon"),
+    ] {
+        for (val_name, default) in [
+            ("Shell", r"c:\windows\explorer.exe"),
+            ("Userinit", r"c:\windows\system32\userinit.exe"),
+        ] {
+            let Some(value) = reg_read_string(root, winlogon, val_name) else {
+                continue;
             };
-            entries.push(PersistenceEntry {
-                category: "Winlogon",
-                location: "HKLM\\...\\Winlogon".to_string(),
-                name: val_name.to_string(),
-                raw_command: raw_cmd,
-                resolved_path: resolved,
-                signature: sig,
-                sha256: hash,
-                severity: sev,
-                mitre: "T1547.004",
-                reason,
-            });
+            for command in value.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                let resolved = resolve_executable_path(command);
+                let (sig, hash) = inspect_file_cached(&resolved, cache);
+                let (sev, reason) = if resolved.eq_ignore_ascii_case(default) || command.eq_ignore_ascii_case("explorer.exe") {
+                    (Severity::Pass, format!("Default Winlogon {}", val_name))
+                } else {
+                    (Severity::High, format!("Not the Windows default for Winlogon {}. It runs at every sign-in", val_name))
+                };
+                entries.push(PersistenceEntry {
+                    category: "Winlogon",
+                    location: location.to_string(),
+                    name: val_name.to_string(),
+                    raw_command: value.clone(),
+                    resolved_path: resolved,
+                    signature: sig,
+                    sha256: hash,
+                    severity: sev,
+                    mitre: "T1547.004",
+                    reason,
+                });
+            }
         }
     }
 
@@ -1086,7 +1087,7 @@ fn collect_persistence(
         }
     }
 
-    // C2. AppInit_DLLs, Netsh Helper DLLs & LSA Authentication Packages (T1546.010 / T1546.007 / T1547.005)
+    // C2. AppInit_DLLs and Netsh helper DLLs (T1546.010 / T1546.007)
     for appinit_key in [
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
         r"SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows",
@@ -1106,7 +1107,7 @@ fn collect_persistence(
                     sha256: hash,
                     severity: Severity::Critical,
                     mitre: "T1546.010",
-                    reason: "AppInit_DLLs injects listed DLL into every user32 GUI process!".into(),
+                    reason: "Loaded into every program that has a window".into(),
                 });
             }
         }
@@ -1164,7 +1165,7 @@ fn collect_persistence(
                 }
                 let full_p = p.to_string_lossy().into_owned();
                 let (sig, hash) = inspect_file_cached(&full_p, cache);
-                let (sev, mitre, reason) = evaluate_persistence_risk("Startup", &full_p, &full_p, &sig);
+                let (sev, mitre, reason) = evaluate_persistence_risk("Startup", &full_p, &full_p, None, &sig);
                 entries.push(PersistenceEntry {
                     category: "Startup",
                     location: label.to_string(),
@@ -1181,38 +1182,48 @@ fn collect_persistence(
         }
     }
 
-    // E. Auto-Start Windows Services (Non-System32 / third-party or suspicious ImagePath) (T1543.003)
+    // E. Services and drivers that start with Windows (T1543.003). Drivers in System32\drivers are left
+    // out: Windows refuses to load unsigned ones.
     let svc_base = r"SYSTEM\CurrentControlSet\Services";
-    let mut svc_checked = 0usize;
     for svc in reg_enum_subkeys(HKEY_LOCAL_MACHINE, svc_base) {
         let sk = format!("{}\\{}", svc_base, svc);
-        let start = reg_read_dword(HKEY_LOCAL_MACHINE, &sk, "Start").unwrap_or(4);
-        // Only inspect Boot(0), System(1), Auto(2) services
-        if start > 2 {
+        // 0 = boot, 1 = system, 2 = automatic
+        if reg_read_dword(HKEY_LOCAL_MACHINE, &sk, "Start").unwrap_or(4) > 2 {
             continue;
         }
         let Some(img) = reg_read_string(HKEY_LOCAL_MACHINE, &sk, "ImagePath") else {
             continue;
         };
-        let resolved = resolve_executable_path(&img);
-        let low_res = resolved.to_ascii_lowercase();
-        // Focus on non-inbox System32\drivers / svchost services to keep triage high-signal & fast
-        let is_core_inbox = low_res.starts_with(r"c:\windows\system32\svchost.exe")
-            || low_res.starts_with(r"c:\windows\system32\drivers\");
-        if is_core_inbox {
+        let target = launch_target(&img);
+        let low_path = target.path.to_ascii_lowercase();
+        if low_path.starts_with(r"c:\windows\system32\drivers\") {
             continue;
         }
-        svc_checked += 1;
-        if svc_checked > 70 {
-            break;
-        }
+        // svchost.exe only hosts the service; the code is in the DLL named by ServiceDll
+        let (command, resolved, via) = if low_path == r"c:\windows\system32\svchost.exe" {
+            let dll = reg_read_string(HKEY_LOCAL_MACHINE, &format!(r"{}\Parameters", sk), "ServiceDll")
+                .or_else(|| reg_read_string(HKEY_LOCAL_MACHINE, &sk, "ServiceDll"));
+            match dll {
+                Some(dll) => {
+                    let path = resolve_executable_path(&dll);
+                    (format!("{}  [ServiceDll: {}]", img, dll), path, Some("svchost"))
+                }
+                None => continue,
+            }
+        } else {
+            (img, target.path, target.via)
+        };
         let (sig, hash) = inspect_file_cached(&resolved, cache);
-        let (sev, mitre, reason) = evaluate_persistence_risk("Service", &img, &resolved, &sig);
+        let (sev, mitre, reason) = evaluate_persistence_risk("Service", &command, &resolved, via, &sig);
+        // Some 80 signed Windows services would bury the rest
+        if via == Some("svchost") && sev == Severity::Pass {
+            continue;
+        }
         entries.push(PersistenceEntry {
             category: "Service",
             location: format!("Services\\{}", svc),
             name: svc,
-            raw_command: img,
+            raw_command: command,
             resolved_path: resolved,
             signature: sig,
             sha256: hash,
@@ -1230,6 +1241,7 @@ fn evaluate_persistence_risk(
     category: &'static str,
     raw_cmd: &str,
     resolved: &str,
+    via: Option<&str>,
     sig: &SignatureInfo,
 ) -> (Severity, &'static str, String) {
     let low_cmd = raw_cmd.to_ascii_lowercase();
@@ -1237,20 +1249,18 @@ fn evaluate_persistence_risk(
     let default_mitre = if category == "Service" { "T1543.003" } else { "T1547.001" };
 
     // Check for suspicious LOLBin / encoded PowerShell / script host abuse
-    if low_cmd.contains("powershell")
-        && (low_cmd.contains("-enc") || low_cmd.contains("-encodedcommand") || low_cmd.contains("bypass") || low_cmd.contains("downloadstring"))
-    {
+    if powershell_use(raw_cmd) == Some(PowerShellUse::Suspicious) {
         return (
             Severity::Critical,
             "T1059.001",
-            "Suspicious PowerShell execution flag (-enc / bypass / download) in persistence entry".into(),
+            "Starts PowerShell with encoded, hidden, policy-bypassing or downloading code".into(),
         );
     }
     if low_cmd.contains("mshta") || low_cmd.contains("wscript") || low_cmd.contains("cscript") || low_cmd.contains("regsvr32") || low_cmd.contains("certutil") {
         return (
             Severity::High,
             "T1218",
-            "LOLBin script/proxy binary referenced directly in auto-start persistence".into(),
+            "Starts through a Windows script or proxy tool that malware often borrows".into(),
         );
     }
     if sig.status == TrustStatus::Untrusted {
@@ -1269,6 +1279,27 @@ fn evaluate_persistence_risk(
     }
 
     let user_writable = is_user_writable_path(&low_path);
+    if sig.status == TrustStatus::AccessDenied {
+        return (
+            Severity::Low,
+            default_mitre,
+            "Windows denied access to the file, so its signature was not checked".into(),
+        );
+    }
+    if let Some(launcher) = via.filter(|&v| sig.status != TrustStatus::Verified && v != "cmd") {
+        return (
+            Severity::High,
+            if launcher == "rundll32" { "T1218.011" } else { default_mitre },
+            format!("{} loads a file that has no valid signature", launcher),
+        );
+    }
+    if powershell_use(raw_cmd).is_some() && sig.status == TrustStatus::Verified {
+        return (
+            Severity::Medium,
+            "T1059.001",
+            "Runs PowerShell at startup. Check what it executes".into(),
+        );
+    }
     if sig.status == TrustStatus::Unsigned && user_writable {
         return (
             Severity::High,
@@ -1318,48 +1349,66 @@ fn collect_process_hunt(
     pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut path_buf = [0u16; 512];
 
+    let mut raw_procs: Vec<(u32, u32, String)> = Vec::with_capacity(200);
+    let mut pid_names: HashMap<u32, String> = HashMap::with_capacity(200);
+
     unsafe {
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
                 let pid = pe.th32ProcessID;
+                let nlen = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                let name = String::from_utf16_lossy(&pe.szExeFile[..nlen]);
+                pid_names.insert(pid, name.clone());
                 if pid > 4 {
-                    let nlen = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                    let name = String::from_utf16_lossy(&pe.szExeFile[..nlen]);
-
-                    let mut exe_path = String::new();
-                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                    if !h.is_null() {
-                        let mut plen = path_buf.len() as u32;
-                        if QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) != 0 && plen > 0 {
-                            exe_path = String::from_utf16_lossy(&path_buf[..plen as usize]);
-                        }
-                        CloseHandle(h);
-                    }
-
-                    let (sig, hash) = inspect_file_cached(&exe_path, cache);
-                    let peers = ext_net.get(&pid).cloned().unwrap_or_default();
-                    let (sev, mitre, reason) = evaluate_process_risk(&name, &exe_path, &sig, &peers);
-
-                    results.push(ProcessHuntEntry {
-                        pid,
-                        ppid: pe.th32ParentProcessID,
-                        name,
-                        exe_path,
-                        signature: sig,
-                        sha256: hash,
-                        external_peers: peers,
-                        severity: sev,
-                        mitre,
-                        reason,
-                    });
+                    raw_procs.push((pid, pe.th32ParentProcessID, name));
                 }
-
                 if Process32NextW(snap, &mut pe) == 0 {
                     break;
                 }
             }
         }
         CloseHandle(snap);
+    }
+
+    for (pid, ppid, name) in raw_procs {
+        let mut exe_path = String::new();
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !h.is_null() {
+                let mut plen = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(h, 0, path_buf.as_mut_ptr(), &mut plen) != 0 && plen > 0 {
+                    exe_path = String::from_utf16_lossy(&path_buf[..plen as usize]);
+                }
+                CloseHandle(h);
+            }
+        }
+
+        let parent_name = pid_names
+            .get(&ppid)
+            .cloned()
+            .unwrap_or_else(|| match ppid {
+                0 => "System Idle".into(),
+                4 => "System".into(),
+                _ => "<exited>".into(),
+            });
+
+        let (sig, hash) = inspect_file_cached(&exe_path, cache);
+        let peers = ext_net.get(&pid).cloned().unwrap_or_default();
+        let (sev, mitre, reason) = evaluate_process_risk(&name, &parent_name, &exe_path, &sig, &peers);
+
+        results.push(ProcessHuntEntry {
+            pid,
+            ppid,
+            parent_name,
+            name,
+            exe_path,
+            signature: sig,
+            sha256: hash,
+            external_peers: peers,
+            severity: sev,
+            mitre,
+            reason,
+        });
     }
 
     results.sort_unstable_by(|a, b| {
@@ -1371,8 +1420,58 @@ fn collect_process_hunt(
     results
 }
 
+/// Detects high-signal suspicious parent-child execution chains (Office macro drops, webshells, WMI/MMC LOLBins).
+pub fn detect_suspicious_lineage(parent_name: &str, child_name: &str) -> Option<(Severity, &'static str, String)> {
+    let p = parent_name.to_ascii_lowercase();
+    let c = child_name.to_ascii_lowercase();
+
+    let is_shell_or_lolbin = matches!(
+        c.as_str(),
+        "cmd.exe" | "powershell.exe" | "pwsh.exe" | "mshta.exe" | "wscript.exe"
+            | "cscript.exe" | "rundll32.exe" | "regsvr32.exe" | "certutil.exe" | "bitsadmin.exe"
+    );
+    let is_office_or_reader = matches!(
+        p.as_str(),
+        "winword.exe" | "excel.exe" | "powerpnt.exe" | "outlook.exe"
+            | "onenote.exe" | "msaccess.exe" | "acrord32.exe" | "acrobat.exe"
+    );
+    if is_office_or_reader && is_shell_or_lolbin {
+        return Some((
+            Severity::Critical,
+            "T1566.001",
+            format!("Suspicious Office/Document child spawn: {} -> {}", parent_name, child_name),
+        ));
+    }
+
+    let is_web_or_db = matches!(
+        p.as_str(),
+        "w3wp.exe" | "httpd.exe" | "nginx.exe" | "php-cgi.exe" | "sqlservr.exe"
+    );
+    let is_webshell_child = is_shell_or_lolbin
+        || matches!(c.as_str(), "whoami.exe" | "net.exe" | "net1.exe" | "nltest.exe");
+    if is_web_or_db && is_webshell_child {
+        return Some((
+            Severity::Critical,
+            "T1505.003",
+            format!("Possible web/database shell execution: {} -> {}", parent_name, child_name),
+        ));
+    }
+
+    let is_wmi_or_dcom = matches!(p.as_str(), "wmiprvse.exe" | "scrcons.exe" | "msdt.exe");
+    if is_wmi_or_dcom && is_shell_or_lolbin {
+        return Some((
+            Severity::High,
+            "T1047",
+            format!("Suspicious WMI/DCOM child process: {} -> {}", parent_name, child_name),
+        ));
+    }
+
+    None
+}
+
 fn evaluate_process_risk(
     name: &str,
+    parent_name: &str,
     exe_path: &str,
     sig: &SignatureInfo,
     external_peers: &[String],
@@ -1385,12 +1484,19 @@ fn evaluate_process_risk(
         low_name.as_str(),
         "svchost.exe" | "lsass.exe" | "csrss.exe" | "services.exe" | "smss.exe" | "wininit.exe" | "winlogon.exe" | "taskhostw.exe"
     );
-    if core_sys && !exe_path.is_empty() && !low_path.starts_with(r"c:\windows\system32\") {
+    // 64-bit Windows also ships a 32-bit svchost.exe
+    let expected_folder = low_path.starts_with(r"c:\windows\system32\")
+        || (low_name == "svchost.exe" && low_path.starts_with(r"c:\windows\syswow64\"));
+    if core_sys && !exe_path.is_empty() && !expected_folder {
         return (
             Severity::Critical,
             "T1036.005",
-            format!("Masquerading alert: '{}' running outside C:\\Windows\\System32!", name),
+            format!("'{}' is a Windows system process but runs from outside C:\\Windows\\System32", name),
         );
+    }
+
+    if let Some(lineage_hit) = detect_suspicious_lineage(parent_name, name) {
+        return lineage_hit;
     }
 
     if sig.status == TrustStatus::Untrusted {
@@ -1519,54 +1625,7 @@ fn collect_external_tcp_by_pid() -> HashMap<u32, Vec<String>> {
         .collect()
 }
 
-/// Parses a Windows registry command line (handling quotes, `\??\`, `\SystemRoot\`, `%ENV%`, bare System32 names).
-pub fn resolve_executable_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-
-    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().unwrap_or(rest).to_string()
-    } else {
-        // Handle unquoted paths with spaces like `C:\Program Files\Foo\bar.exe -arg`
-        let low = trimmed.to_ascii_lowercase();
-        let mut found = None;
-        for ext in [".exe", ".dll", ".sys", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".msi"] {
-            if let Some(pos) = low.find(ext) {
-                let end = pos + ext.len();
-                if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
-                    found = Some(trimmed[..end].to_string());
-                    break;
-                }
-            }
-        }
-        found.unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or(trimmed).to_string())
-    };
-
-    let mut path = expand_env_string(&candidate);
-    if let Some(rest) = path.strip_prefix(r"\??\") {
-        path = rest.to_string();
-    } else if let Some(rest) = path.strip_prefix(r"\SystemRoot\") {
-        path = format!(r"C:\Windows\{}", rest);
-    } else if let Some(rest) = path.strip_prefix(r"system32\").or_else(|| path.strip_prefix(r"System32\")) {
-        path = format!(r"C:\Windows\System32\{}", rest);
-    } else if !path.contains('\\') && !path.contains(':') {
-        let sys_cand = format!(r"C:\Windows\System32\{}", path);
-        if Path::new(&sys_cand).exists() {
-            path = sys_cand;
-        } else {
-            let win_cand = format!(r"C:\Windows\{}", path);
-            if Path::new(&win_cand).exists() {
-                path = win_cand;
-            }
-        }
-    }
-
-    path
-}
-
-fn is_user_writable_path(low_path: &str) -> bool {
+pub fn is_user_writable_path(low_path: &str) -> bool {
     low_path.contains(r"\appdata\")
         || low_path.contains(r"\temp\")
         || low_path.contains(r"\tmp\")
@@ -1575,11 +1634,15 @@ fn is_user_writable_path(low_path: &str) -> bool {
         || low_path.contains(r"\programdata\")
 }
 
+/// Quotes a CSV field. Fields a spreadsheet would run as a formula get a leading apostrophe: this
+/// report quotes file names, commands and log text that an attacker may have written.
 fn csv_esc(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let is_formula = s.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let field = if is_formula { format!("'{}", s) } else { s.to_string() };
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        s.to_string()
+        field
     }
 }
 
@@ -1601,27 +1664,6 @@ fn json_esc(s: &str) -> String {
     out
 }
 
-fn replace_ci(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let h_low = haystack.to_ascii_lowercase();
-    let n_low = needle.to_ascii_lowercase();
-    if h_low.len() != haystack.len() || n_low.len() != needle.len() {
-        return haystack.to_string();
-    }
-    let mut out = String::with_capacity(haystack.len());
-    let mut pos = 0;
-    while let Some(rel) = h_low[pos..].find(&n_low) {
-        let abs = pos + rel;
-        out.push_str(&haystack[pos..abs]);
-        out.push_str(replacement);
-        pos = abs + needle.len();
-    }
-    out.push_str(&haystack[pos..]);
-    out
-}
-
 fn is_custom_root_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
     if low.is_empty() || !low.starts_with("c:\\") {
@@ -1636,15 +1678,41 @@ fn is_custom_root_path(path: &str) -> bool {
         || low.starts_with(r"c:\packages\"))
 }
 
-fn is_public_ipv4_str(ip: &str) -> bool {
-    let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    let o = v4.octets();
-    !(o[0] == 0
-        || o[0] == 10
-        || o[0] == 127
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 169 && o[1] == 254))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn risk(command: &str, status: TrustStatus) -> Severity {
+        let target = launch_target(command);
+        let sig = SignatureInfo {
+            status,
+            signer: "Contoso".into(),
+        };
+        evaluate_persistence_risk("Run Key", command, &target.path, target.via, &sig).0
+    }
+
+    #[test]
+    fn rates_autostart_commands() {
+        use TrustStatus::{Unsigned, Verified};
+        assert_eq!(risk(r"C:\Program Files\App\a.exe", Verified), Severity::Pass);
+        assert_eq!(risk(r"rundll32.exe C:\App\a.dll,Run", Verified), Severity::Pass);
+        assert_eq!(risk(r"rundll32.exe C:\App\a.dll,Run", Unsigned), Severity::High);
+        assert_eq!(risk("powershell.exe -e SQBFAFgA", Verified), Severity::Critical);
+        assert_eq!(risk("powershell.exe Start-Sleep 1", Verified), Severity::Medium);
+    }
+
+    #[test]
+    fn csv_fields_cannot_become_formulas() {
+        assert_eq!(csv_esc("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_esc("-enc a,b"), "\"'-enc a,b\"");
+        assert_eq!(csv_esc("plain"), "plain");
+    }
+
+    #[test]
+    fn system_names_are_only_trusted_in_system_folders() {
+        let sig = SignatureInfo { status: TrustStatus::Verified, signer: String::new() };
+        let rate = |path: &str| evaluate_process_risk("svchost.exe", "services.exe", path, &sig, &[]).0;
+        assert_eq!(rate(r"C:\Windows\SysWOW64\svchost.exe"), Severity::Pass);
+        assert_eq!(rate(r"C:\Users\a\svchost.exe"), Severity::Critical);
+    }
 }
