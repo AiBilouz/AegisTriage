@@ -1,0 +1,646 @@
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::ptr::{null, null_mut};
+
+use crate::win32::{
+    to_wide, to_wide_no_null, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    GdipAddPathArc, GdipAddPathPolygon, GdipClosePathFigure, GdipCreateFont,
+    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath,
+    GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
+    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+    GdipDeleteStringFormat, GdipDrawArc, GdipDrawEllipse, GdipDrawLine, GdipDrawPath,
+    GdipDrawRectangle, GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillRectangle,
+    GdipGraphicsClear, GdipMeasureString, GdipResetClip, GdipSetClipRect, GdipSetPenEndCap,
+    GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
+    GdipSetStringFormatAlign, GdipSetStringFormatFlags, GdipSetStringFormatLineAlign,
+    GdipSetStringFormatTrimming, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COMBINE_MODE_REPLACE, DIB_RGB_COLORS,
+    FILL_MODE_ALTERNATE, FONT_STYLE_BOLD, FONT_STYLE_REGULAR, GdiplusStartupInput, HBITMAP, HDC,
+    HGDIOBJ, LINEAR_GRADIENT_VERTICAL, LINE_CAP_ROUND, LINE_JOIN_ROUND, PIXEL_OFFSET_HIGH_QUALITY,
+    PointF, RectF, SMOOTHING_MODE_ANTI_ALIAS, SRCCOPY, STRING_ALIGNMENT_CENTER,
+    STRING_ALIGNMENT_FAR, STRING_ALIGNMENT_NEAR, STRING_FORMAT_FLAGS_NO_WRAP,
+    STRING_TRIMMING_ELLIPSIS_CHARACTER, STRING_TRIMMING_ELLIPSIS_PATH, TEXT_RENDERING_CLEAR_TYPE,
+    UNIT_PIXEL, WRAP_MODE_TILE_FLIP_XY,
+};
+
+pub struct GdiPlusGuard {
+    token: usize,
+}
+
+impl GdiPlusGuard {
+    pub fn init() -> Option<Self> {
+        let input = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            DebugEventCallback: null(),
+            SuppressBackgroundThread: 0,
+            SuppressExternalCodecs: 0,
+        };
+        let mut token = 0usize;
+        if unsafe { GdiplusStartup(&mut token, &input, null_mut()) } == 0 {
+            Some(Self { token })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for GdiPlusGuard {
+    fn drop(&mut self) {
+        unsafe {
+            GdiplusShutdown(self.token);
+        }
+    }
+}
+
+pub struct Surface {
+    pub hdc: HDC,
+    bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
+    bits: *mut u8,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Surface {
+    pub fn new() -> Self {
+        Self {
+            hdc: null_mut(),
+            bitmap: null_mut(),
+            old_bitmap: null_mut(),
+            bits: null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    pub fn ensure_size(&mut self, ref_hdc: HDC, width: i32, height: i32) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h && !self.hdc.is_null() {
+            return false;
+        }
+        self.destroy();
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(ref_hdc);
+            if mem_dc.is_null() {
+                return false;
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                return false;
+            }
+            let old = SelectObject(mem_dc, bmp);
+            self.hdc = mem_dc;
+            self.bitmap = bmp;
+            self.old_bitmap = old;
+            self.bits = bits as *mut u8;
+            self.width = w;
+            self.height = h;
+        }
+        true
+    }
+
+    pub fn blit_to(&self, dst_hdc: HDC, dst_x: i32, dst_y: i32) {
+        if self.hdc.is_null() || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        unsafe {
+            BitBlt(dst_hdc, dst_x, dst_y, self.width, self.height, self.hdc, 0, 0, SRCCOPY);
+        }
+    }
+
+    pub fn save_bmp(&self, path: &str) -> std::io::Result<()> {
+        if self.bits.is_null() || self.width <= 0 || self.height <= 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "surface uninitialized"));
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row_bytes_out = (w * 3 + 3) & !3;
+        let pixel_size = (row_bytes_out * h) as u32;
+        let file_size = 54u32 + pixel_size;
+
+        let file = File::create(path)?;
+        let mut out = BufWriter::new(file);
+        out.write_all(b"BM")?;
+        out.write_all(&file_size.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&54u32.to_le_bytes())?;
+        out.write_all(&40u32.to_le_bytes())?;
+        out.write_all(&(self.width).to_le_bytes())?;
+        out.write_all(&(self.height).to_le_bytes())?;
+        out.write_all(&1u16.to_le_bytes())?;
+        out.write_all(&24u16.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&pixel_size.to_le_bytes())?;
+        out.write_all(&2835i32.to_le_bytes())?;
+        out.write_all(&2835i32.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+
+        let src = unsafe { std::slice::from_raw_parts(self.bits, w * h * 4) };
+        let mut row = vec![0u8; row_bytes_out];
+        for y in (0..h).rev() {
+            let src_row = &src[y * w * 4..(y + 1) * w * 4];
+            for x in 0..w {
+                row[x * 3] = src_row[x * 4];
+                row[x * 3 + 1] = src_row[x * 4 + 1];
+                row[x * 3 + 2] = src_row[x * 4 + 2];
+            }
+            out.write_all(&row)?;
+        }
+        out.flush()
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            if !self.hdc.is_null() {
+                if !self.old_bitmap.is_null() {
+                    SelectObject(self.hdc, self.old_bitmap);
+                }
+                if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                }
+                DeleteDC(self.hdc);
+            }
+        }
+        self.hdc = null_mut();
+        self.bitmap = null_mut();
+        self.old_bitmap = null_mut();
+        self.bits = null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+pub struct FontCache {
+    scale: f32,
+    ui_family: *mut c_void,
+    mono_family: *mut c_void,
+    pub hero: *mut c_void,
+    pub gauge: *mut c_void,
+    pub title: *mut c_void,
+    pub heading: *mut c_void,
+    pub body: *mut c_void,
+    pub body_bold: *mut c_void,
+    pub small: *mut c_void,
+    pub small_bold: *mut c_void,
+    pub tiny: *mut c_void,
+    pub mono: *mut c_void,
+    pub mono_small: *mut c_void,
+    pub fmt_left_mid: *mut c_void,
+    pub fmt_right_mid: *mut c_void,
+    pub fmt_center_mid: *mut c_void,
+    pub fmt_path_mid: *mut c_void,
+    pub fmt_left_wrap: *mut c_void,
+}
+
+impl FontCache {
+    pub fn new(scale: f32) -> Self {
+        let ui_family = create_family(&["Segoe UI", "Tahoma", "Arial"]);
+        let mono_family = create_family(&["Cascadia Mono", "Consolas", "Courier New"]);
+
+        Self {
+            scale,
+            ui_family,
+            mono_family,
+            hero: create_font(ui_family, 22.0 * scale, FONT_STYLE_BOLD),
+            gauge: create_font(ui_family, 18.0 * scale, FONT_STYLE_BOLD),
+            title: create_font(ui_family, 15.0 * scale, FONT_STYLE_BOLD),
+            heading: create_font(ui_family, 13.0 * scale, FONT_STYLE_BOLD),
+            body: create_font(ui_family, 12.2 * scale, FONT_STYLE_REGULAR),
+            body_bold: create_font(ui_family, 12.2 * scale, FONT_STYLE_BOLD),
+            small: create_font(ui_family, 11.2 * scale, FONT_STYLE_REGULAR),
+            small_bold: create_font(ui_family, 11.2 * scale, FONT_STYLE_BOLD),
+            tiny: create_font(ui_family, 10.0 * scale, FONT_STYLE_REGULAR),
+            mono: create_font(mono_family, 11.5 * scale, FONT_STYLE_REGULAR),
+            mono_small: create_font(mono_family, 10.5 * scale, FONT_STYLE_REGULAR),
+            fmt_left_mid: create_format(STRING_ALIGNMENT_NEAR, STRING_ALIGNMENT_CENTER, STRING_TRIMMING_ELLIPSIS_CHARACTER),
+            fmt_right_mid: create_format(STRING_ALIGNMENT_FAR, STRING_ALIGNMENT_CENTER, STRING_TRIMMING_ELLIPSIS_CHARACTER),
+            fmt_center_mid: create_format(STRING_ALIGNMENT_CENTER, STRING_ALIGNMENT_CENTER, STRING_TRIMMING_ELLIPSIS_CHARACTER),
+            fmt_path_mid: create_format(STRING_ALIGNMENT_NEAR, STRING_ALIGNMENT_CENTER, STRING_TRIMMING_ELLIPSIS_PATH),
+            fmt_left_wrap: create_wrap_format(),
+        }
+    }
+
+    pub fn ensure_scale(&mut self, scale: f32) {
+        if (self.scale - scale).abs() > 0.01 {
+            *self = Self::new(scale);
+        }
+    }
+}
+
+impl Drop for FontCache {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [
+                self.hero,
+                self.gauge,
+                self.title,
+                self.heading,
+                self.body,
+                self.body_bold,
+                self.small,
+                self.small_bold,
+                self.tiny,
+                self.mono,
+                self.mono_small,
+            ] {
+                if !f.is_null() {
+                    GdipDeleteFont(f);
+                }
+            }
+            for fmt in [self.fmt_left_mid, self.fmt_right_mid, self.fmt_center_mid, self.fmt_path_mid, self.fmt_left_wrap] {
+                if !fmt.is_null() {
+                    GdipDeleteStringFormat(fmt);
+                }
+            }
+            if !self.ui_family.is_null() {
+                GdipDeleteFontFamily(self.ui_family);
+            }
+            if !self.mono_family.is_null() {
+                GdipDeleteFontFamily(self.mono_family);
+            }
+        }
+    }
+}
+
+fn create_family(names: &[&str]) -> *mut c_void {
+    for name in names {
+        let w = to_wide(name);
+        let mut fam = null_mut();
+        if unsafe { GdipCreateFontFamilyFromName(w.as_ptr(), null_mut(), &mut fam) } == 0 && !fam.is_null() {
+            return fam;
+        }
+    }
+    null_mut()
+}
+
+fn create_font(family: *mut c_void, px: f32, style: i32) -> *mut c_void {
+    let mut font = null_mut();
+    if !family.is_null() {
+        unsafe {
+            GdipCreateFont(family, px.max(8.0), style, UNIT_PIXEL, &mut font);
+        }
+    }
+    font
+}
+
+fn create_format(align: i32, line_align: i32, trimming: i32) -> *mut c_void {
+    let mut fmt = null_mut();
+    unsafe {
+        if GdipCreateStringFormat(STRING_FORMAT_FLAGS_NO_WRAP, 0, &mut fmt) == 0 && !fmt.is_null() {
+            GdipSetStringFormatAlign(fmt, align);
+            GdipSetStringFormatLineAlign(fmt, line_align);
+            GdipSetStringFormatTrimming(fmt, trimming);
+            GdipSetStringFormatFlags(fmt, STRING_FORMAT_FLAGS_NO_WRAP);
+        }
+    }
+    fmt
+}
+
+fn create_wrap_format() -> *mut c_void {
+    let mut fmt = null_mut();
+    unsafe {
+        if GdipCreateStringFormat(0, 0, &mut fmt) == 0 && !fmt.is_null() {
+            GdipSetStringFormatAlign(fmt, STRING_ALIGNMENT_NEAR);
+            GdipSetStringFormatLineAlign(fmt, STRING_ALIGNMENT_NEAR);
+            GdipSetStringFormatTrimming(fmt, STRING_TRIMMING_ELLIPSIS_CHARACTER);
+            GdipSetStringFormatFlags(fmt, 0);
+        }
+    }
+    fmt
+}
+
+pub struct Canvas {
+    g: *mut c_void,
+}
+
+impl Canvas {
+    pub fn from_hdc(hdc: HDC) -> Option<Self> {
+        let mut g = null_mut();
+        if unsafe { GdipCreateFromHDC(hdc, &mut g) } != 0 || g.is_null() {
+            return None;
+        }
+        unsafe {
+            GdipSetSmoothingMode(g, SMOOTHING_MODE_ANTI_ALIAS);
+            GdipSetTextRenderingHint(g, TEXT_RENDERING_CLEAR_TYPE);
+            GdipSetPixelOffsetMode(g, PIXEL_OFFSET_HIGH_QUALITY);
+        }
+        Some(Self { g })
+    }
+
+    pub fn clear(&self, argb: u32) {
+        unsafe {
+            GdipGraphicsClear(self.g, argb);
+        }
+    }
+
+    pub fn set_clip(&self, r: RectF) {
+        unsafe {
+            GdipSetClipRect(self.g, r.x, r.y, r.width.max(0.0), r.height.max(0.0), COMBINE_MODE_REPLACE);
+        }
+    }
+
+    pub fn reset_clip(&self) {
+        unsafe {
+            GdipResetClip(self.g);
+        }
+    }
+
+    pub fn fill_rect(&self, r: RectF, argb: u32) {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mut b = null_mut();
+            if GdipCreateSolidFill(argb, &mut b) == 0 && !b.is_null() {
+                GdipFillRectangle(self.g, b, r.x, r.y, r.width, r.height);
+                GdipDeleteBrush(b);
+            }
+        }
+    }
+
+    pub fn stroke_rect(&self, r: RectF, argb: u32, w: f32) {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mut p = null_mut();
+            if GdipCreatePen1(argb, w, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+                GdipDrawRectangle(self.g, p, r.x, r.y, r.width, r.height);
+                GdipDeletePen(p);
+            }
+        }
+    }
+
+    pub fn fill_round_rect(&self, r: RectF, rad: f32, argb: u32) {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        let rad = rad.min(r.width * 0.5).min(r.height * 0.5);
+        if rad < 0.8 {
+            self.fill_rect(r, argb);
+            return;
+        }
+        if let Some(path) = build_round_rect_path(r, rad) {
+            unsafe {
+                let mut b = null_mut();
+                if GdipCreateSolidFill(argb, &mut b) == 0 && !b.is_null() {
+                    GdipFillPath(self.g, b, path);
+                    GdipDeleteBrush(b);
+                }
+                GdipDeletePath(path);
+            }
+        }
+    }
+
+    pub fn fill_round_gradient_v(&self, r: RectF, rad: f32, c1: u32, c2: u32) {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        let rad = rad.min(r.width * 0.5).min(r.height * 0.5);
+        if rad < 0.8 || r.width < 2.0 || r.height < 2.0 {
+            self.fill_rect(r, c1);
+            return;
+        }
+        if let Some(path) = build_round_rect_path(r, rad) {
+            unsafe {
+                let mut b = null_mut();
+                let rc = GdipCreateLineBrushFromRect(
+                    &r,
+                    c1,
+                    c2,
+                    LINEAR_GRADIENT_VERTICAL,
+                    WRAP_MODE_TILE_FLIP_XY,
+                    &mut b,
+                );
+                if rc == 0 && !b.is_null() {
+                    GdipFillPath(self.g, b, path);
+                    GdipDeleteBrush(b);
+                } else {
+                    self.fill_round_rect(r, rad, c1);
+                }
+                GdipDeletePath(path);
+            }
+        }
+    }
+
+    pub fn stroke_round_rect(&self, r: RectF, rad: f32, argb: u32, w: f32) {
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return;
+        }
+        let rad = rad.min(r.width * 0.5).min(r.height * 0.5);
+        if rad < 0.8 {
+            self.stroke_rect(r, argb, w);
+            return;
+        }
+        if let Some(path) = build_round_rect_path(r, rad) {
+            unsafe {
+                let mut p = null_mut();
+                if GdipCreatePen1(argb, w, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+                    GdipDrawPath(self.g, p, path);
+                    GdipDeletePen(p);
+                }
+                GdipDeletePath(path);
+            }
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, argb: u32) {
+        unsafe {
+            let mut b = null_mut();
+            if GdipCreateSolidFill(argb, &mut b) == 0 && !b.is_null() {
+                GdipFillEllipse(self.g, b, cx - r, cy - r, r * 2.0, r * 2.0);
+                GdipDeleteBrush(b);
+            }
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, argb: u32, w: f32) {
+        unsafe {
+            let mut p = null_mut();
+            if GdipCreatePen1(argb, w, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+                GdipDrawEllipse(self.g, p, cx - r, cy - r, r * 2.0, r * 2.0);
+                GdipDeletePen(p);
+            }
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, argb: u32, w: f32) {
+        unsafe {
+            let mut p = null_mut();
+            if GdipCreatePen1(argb, w, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+                GdipSetPenStartCap(p, LINE_CAP_ROUND);
+                GdipSetPenEndCap(p, LINE_CAP_ROUND);
+                GdipDrawLine(self.g, p, x1, y1, x2, y2);
+                GdipDeletePen(p);
+            }
+        }
+    }
+
+    pub fn draw_ring_gauge(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        pct_0_100: f32,
+        track_col: u32,
+        arc_col: u32,
+    ) {
+        self.stroke_circle(cx, cy, radius, track_col, thickness);
+        let sweep = (pct_0_100.clamp(0.0, 100.0) / 100.0) * 360.0;
+        if sweep < 0.8 {
+            return;
+        }
+        unsafe {
+            let mut p = null_mut();
+            if GdipCreatePen1(arc_col, thickness, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+                GdipSetPenStartCap(p, LINE_CAP_ROUND);
+                GdipSetPenEndCap(p, LINE_CAP_ROUND);
+                GdipDrawArc(self.g, p, cx - radius, cy - radius, radius * 2.0, radius * 2.0, -90.0, sweep);
+                GdipDeletePen(p);
+            }
+        }
+    }
+
+    pub fn draw_text(&self, text: &str, rect: RectF, font: *mut c_void, fmt: *mut c_void, argb: u32) {
+        if text.is_empty() || font.is_null() || rect.width <= 1.0 || rect.height <= 1.0 {
+            return;
+        }
+        let w = to_wide_no_null(text);
+        unsafe {
+            let mut b = null_mut();
+            if GdipCreateSolidFill(argb, &mut b) == 0 && !b.is_null() {
+                GdipDrawString(self.g, w.as_ptr(), w.len() as i32, font, &rect, fmt, b);
+                GdipDeleteBrush(b);
+            }
+        }
+    }
+
+    pub fn measure_text_width(&self, text: &str, font: *mut c_void, fmt: *mut c_void) -> f32 {
+        if text.is_empty() || font.is_null() {
+            return 0.0;
+        }
+        let w = to_wide_no_null(text);
+        let layout = RectF::new(0.0, 0.0, 4000.0, 200.0);
+        let mut bbox = RectF::default();
+        let mut fitted = 0i32;
+        let mut lines = 0i32;
+        unsafe {
+            GdipMeasureString(self.g, w.as_ptr(), w.len() as i32, font, &layout, fmt, &mut bbox, &mut fitted, &mut lines);
+        }
+        bbox.width
+    }
+
+    /// Tactical Shield-Check vector emblem.
+    pub fn draw_aegis_logo(&self, x: f32, y: f32, size: f32) {
+        let bg = RectF::new(x, y, size, size);
+        self.fill_round_gradient_v(bg, size * 0.24, 0xFF1A2444, 0xFF0C1224);
+        self.stroke_round_rect(bg, size * 0.24, 0xFF4F46E5, 1.0);
+
+        let shield_pts = [
+            PointF { x: x + size * 0.50, y: y + size * 0.16 },
+            PointF { x: x + size * 0.78, y: y + size * 0.25 },
+            PointF { x: x + size * 0.76, y: y + size * 0.54 },
+            PointF { x: x + size * 0.50, y: y + size * 0.84 },
+            PointF { x: x + size * 0.24, y: y + size * 0.54 },
+            PointF { x: x + size * 0.22, y: y + size * 0.25 },
+        ];
+        unsafe {
+            let mut path = null_mut();
+            if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                GdipAddPathPolygon(path, shield_pts.as_ptr(), shield_pts.len() as i32);
+                GdipClosePathFigure(path);
+                let mut brush = null_mut();
+                if GdipCreateLineBrushFromRect(
+                    &bg,
+                    0xFF6366F1,
+                    0xFF0EA5E9,
+                    LINEAR_GRADIENT_VERTICAL,
+                    WRAP_MODE_TILE_FLIP_XY,
+                    &mut brush,
+                ) == 0
+                    && !brush.is_null()
+                {
+                    GdipFillPath(self.g, brush, path);
+                    GdipDeleteBrush(brush);
+                }
+                GdipDeletePath(path);
+            }
+
+            let chk = [
+                PointF { x: x + size * 0.36, y: y + size * 0.51 },
+                PointF { x: x + size * 0.46, y: y + size * 0.62 },
+                PointF { x: x + size * 0.65, y: y + size * 0.40 },
+            ];
+            let mut pen = null_mut();
+            if GdipCreatePen1(0xFFFFFFFF, (size * 0.085).max(1.8), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+                GdipSetPenStartCap(pen, LINE_CAP_ROUND);
+                GdipSetPenEndCap(pen, LINE_CAP_ROUND);
+                GdipSetPenLineJoin(pen, LINE_JOIN_ROUND);
+                crate::win32::GdipDrawLines(self.g, pen, chk.as_ptr(), chk.len() as i32);
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    pub fn draw_search_icon(&self, cx: f32, cy: f32, size: f32, color: u32) {
+        let r = size * 0.31;
+        let ox = cx - size * 0.08;
+        let oy = cy - size * 0.08;
+        self.stroke_circle(ox, oy, r, color, (size * 0.12).max(1.4));
+        let d = r * 0.72;
+        self.draw_line(ox + d, oy + d, cx + size * 0.36, cy + size * 0.36, color, (size * 0.13).max(1.5));
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.g.is_null() {
+                GdipDeleteGraphics(self.g);
+            }
+        }
+    }
+}
+
+fn build_round_rect_path(r: RectF, rad: f32) -> Option<*mut c_void> {
+    let mut path = null_mut();
+    let d = rad * 2.0;
+    unsafe {
+        if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+            return None;
+        }
+        GdipAddPathArc(path, r.x, r.y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, r.right() - d, r.y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, r.right() - d, r.bottom() - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, r.x, r.bottom() - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    }
+    Some(path)
+}
