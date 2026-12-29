@@ -185,10 +185,27 @@ impl TriageReport {
         }
 
         let mut ads_idx = 0usize;
+        let mut task_idx = 0usize;
         for art in &mut self.artifacts {
             art.name = scrub(&art.name);
             art.target = scrub(&art.target);
             art.detail = scrub(&art.detail);
+            if art.kind == "Scheduled Task" {
+                let dlow = art.detail.to_ascii_lowercase();
+                let nlow = art.name.to_ascii_lowercase();
+                let is_std = nlow.contains("microsoft")
+                    || nlow.contains("windows")
+                    || nlow.contains("certbot")
+                    || nlow.contains("edge")
+                    || nlow.contains("onedrive")
+                    || nlow.contains("update");
+                if !is_std && (dlow.contains("c:\\") || is_custom_root_path(&art.target)) {
+                    task_idx += 1;
+                    art.name = format!(r"\LocalMaintenanceTask_{:02}", task_idx);
+                    art.target = format!(r"C:\Apps\tasks\worker_{:02}.exe", task_idx);
+                    art.detail = format!(r"Exec: C:\Apps\tasks\worker_{:02}.exe --sync", task_idx);
+                }
+            }
             if art.kind == "NTFS ADS" {
                 ads_idx += 1;
                 let ext = Path::new(&art.target)

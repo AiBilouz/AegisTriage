@@ -1,10 +1,10 @@
 # AegisTriage
 
-**Standalone, read-only native Windows DFIR, threat-hunting, and binary forensics workstation written in pure Rust — zero external crate dependencies, ~787 KB portable `.exe`.**
+**Standalone, read-only native Windows DFIR, threat-hunting, and binary forensics workstation written in pure Rust — zero external crate dependencies, ~794 KB portable `.exe`.**
 
 ![Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%2FServer%20x64-0284c7?style=flat-square)
 ![Pure Rust](https://img.shields.io/badge/Rust-Zero%20Crates-f97316?style=flat-square)
-![Binary Size](https://img.shields.io/badge/Release%20Binary-~787%20KB-10b981?style=flat-square)
+![Binary Size](https://img.shields.io/badge/Release%20Binary-~794%20KB-10b981?style=flat-square)
 ![Read-Only DFIR](https://img.shields.io/badge/Mode-Read--Only%20DFIR-6366f1?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-64748b?style=flat-square)
 
@@ -12,7 +12,7 @@
 
 ## Why AegisTriage?
 
-Drop a single ~787 KB portable executable onto any Windows 10, Windows 11, or Windows Server host and run full incident triage with **zero installation**, **zero external crates**, **zero PowerShell/WMI subprocess spawning**, and **zero disk or registry writes**. Every audit talks directly to native Windows APIs (`advapi32`, `wevtapi`, `wintrust`, `crypt32`, `bcrypt`, `iphlpapi`, `kernel32`, `gdiplus`, `dwmapi`).
+Drop a single ~794 KB portable executable onto any Windows 10, Windows 11, or Windows Server host and run full incident triage with **zero installation**, **zero external crates**, **zero PowerShell/WMI subprocess spawning**, and **zero disk or registry writes**. Built in a matte forensic carbon & clinical teal dossier interface (`#111418` + `#2AA198`) talking directly to native Windows APIs (`advapi32`, `wevtapi`, `wintrust`, `crypt32`, `bcrypt`, `iphlpapi`, `kernel32`, `gdiplus`, `dwmapi`).
 
 ## Screenshots
 
@@ -31,8 +31,8 @@ Walks live process virtual address spaces (`VirtualQueryEx`) to detect unbacked 
 
 ![AegisTriage Memory and DLL Sideloading Hunter](docs/screenshots/memory.png)
 
-### 4. Deep DFIR Artifacts Collector
-Collects **Scheduled Tasks XML** (`C:\Windows\System32\Tasks`, `T1053.005`), **Defender Exclusions** (`T1562.001`), **Hosts File** redirections (`T1565.001`), live **Named Pipes** (`\\.\pipe\*`) matched against Cobalt Strike / PsExec / Impacket / Mimikatz C2 pipe signatures (`T1559`), and **NTFS Alternate Data Streams** (`FindFirstStreamW` hidden streams + `Zone.Identifier` Mark-of-the-Web origins, `T1564.004`).
+### 4. Deep DFIR Artifacts Collector + Artifact Inspector
+Collects **Scheduled Tasks XML** (`C:\Windows\System32\Tasks`, `T1053.005`), **Defender Exclusions** (`T1562.001`), **Hosts File** redirections (`T1565.001`), live **Named Pipes** (`\\.\pipe\*`) matched against Cobalt Strike / PsExec / Impacket / Mimikatz C2 pipe signatures (`T1559`), and **NTFS Alternate Data Streams** (`FindFirstStreamW` hidden streams + `Zone.Identifier` Mark-of-the-Web origins, `T1564.004`), paired with a wrapped right-hand **Artifact Inspector** for full evidence copy and Explorer reveal.
 
 ![AegisTriage Deep DFIR Artifacts](docs/screenshots/artifacts.png)
 
@@ -52,7 +52,7 @@ Drop any `.exe`, `.dll`, or `.sys` directly onto the window for instant static t
 
 | Key | Module | Primary Win32 / Native APIs |
 |---|---|---|
-| `1` | **Posture & Triage** | 12 live hardening baseline checks (`RegOpenKeyExW` / `RegQueryValueExW`), 0–100 Hardening Score, all-module findings matrix |
+| `1` | **Posture & Triage** | 12 live hardening baseline checks (`RegOpenKeyExW` / `RegQueryValueExW`), 0–100 Hardening Score, findings summary, click-to-copy remediation |
 | `2` | **Event Log Hunter** | `wevtapi.dll` (`EvtQuery`, `EvtNext`, `EvtRender`) across System, Security, PowerShell, Defender, and TaskScheduler |
 | `3` | **Persistence** | Registry Run/RunOnce, Winlogon, Services, IFEO, `AppInit_DLLs`, `Netsh` helpers, Startup folders + `WinVerifyTrust` / `CryptCATAdmin*` |
 | `4` | **Process & Net** | `CreateToolhelp32Snapshot`, `QueryFullProcessImageNameW`, `GetExtendedTcpTable` (IPv4/IPv6 external peer correlation) |

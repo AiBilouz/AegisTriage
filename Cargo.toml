@@ -1,6 +1,6 @@
 [package]
 name = "aegis_triage"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "AegisTriage v2.0 — Standalone native Windows DFIR workstation: Event Log Hunter, Persistence Auditor, Memory RWX & DLL Sideloading Hunter, Deep Artifacts Collector, PE Forensics Lab, and YARA-lite IOC Scanner in pure Rust"
 authors = ["AegisTriage"]

@@ -418,6 +418,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     pub fn fill_round_gradient_v(&self, r: RectF, rad: f32, c1: u32, c2: u32) {
         if r.width <= 0.0 || r.height <= 0.0 {
             return;
@@ -557,19 +558,19 @@ impl Canvas {
         bbox.width
     }
 
-    /// Tactical Shield-Check vector emblem.
+    /// Flat matte carbon shield emblem with Clinical Signal Teal mark (no purple gradient).
     pub fn draw_aegis_logo(&self, x: f32, y: f32, size: f32) {
         let bg = RectF::new(x, y, size, size);
-        self.fill_round_gradient_v(bg, size * 0.24, 0xFF1A2444, 0xFF0C1224);
-        self.stroke_round_rect(bg, size * 0.24, 0xFF4F46E5, 1.0);
+        self.fill_round_rect(bg, size * 0.22, 0xFF1B2027);
+        self.stroke_round_rect(bg, size * 0.22, 0xFF2D3540, 1.0);
 
         let shield_pts = [
             PointF { x: x + size * 0.50, y: y + size * 0.16 },
-            PointF { x: x + size * 0.78, y: y + size * 0.25 },
-            PointF { x: x + size * 0.76, y: y + size * 0.54 },
+            PointF { x: x + size * 0.77, y: y + size * 0.25 },
+            PointF { x: x + size * 0.75, y: y + size * 0.54 },
             PointF { x: x + size * 0.50, y: y + size * 0.84 },
-            PointF { x: x + size * 0.24, y: y + size * 0.54 },
-            PointF { x: x + size * 0.22, y: y + size * 0.25 },
+            PointF { x: x + size * 0.25, y: y + size * 0.54 },
+            PointF { x: x + size * 0.23, y: y + size * 0.25 },
         ];
         unsafe {
             let mut path = null_mut();
@@ -577,16 +578,7 @@ impl Canvas {
                 GdipAddPathPolygon(path, shield_pts.as_ptr(), shield_pts.len() as i32);
                 GdipClosePathFigure(path);
                 let mut brush = null_mut();
-                if GdipCreateLineBrushFromRect(
-                    &bg,
-                    0xFF6366F1,
-                    0xFF0EA5E9,
-                    LINEAR_GRADIENT_VERTICAL,
-                    WRAP_MODE_TILE_FLIP_XY,
-                    &mut brush,
-                ) == 0
-                    && !brush.is_null()
-                {
+                if GdipCreateSolidFill(0xFF2AA198, &mut brush) == 0 && !brush.is_null() {
                     GdipFillPath(self.g, brush, path);
                     GdipDeleteBrush(brush);
                 }
@@ -599,7 +591,7 @@ impl Canvas {
                 PointF { x: x + size * 0.65, y: y + size * 0.40 },
             ];
             let mut pen = null_mut();
-            if GdipCreatePen1(0xFFFFFFFF, (size * 0.085).max(1.8), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+            if GdipCreatePen1(0xFF0D1014, (size * 0.09).max(1.8), UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
                 GdipSetPenStartCap(pen, LINE_CAP_ROUND);
                 GdipSetPenEndCap(pen, LINE_CAP_ROUND);
                 GdipSetPenLineJoin(pen, LINE_JOIN_ROUND);

@@ -713,11 +713,20 @@ impl AppState {
         let s = self.scale;
         let hov = self.is_hovered(act);
         let (bg, border, fg) = if let Some(ac) = accent {
-            (
-                if hov { with_alpha(ac, 78) } else { with_alpha(ac, 44) },
-                with_alpha(ac, 200),
-                ac,
-            )
+            if ac == theme::ACCENT_INDIGO {
+                // High-craft off-white primary CTA with dark carbon ink
+                (
+                    if hov { 0xFFFFFFFF } else { theme::TEXT_PRIMARY },
+                    theme::TEXT_PRIMARY,
+                    theme::TEXT_ON_LIGHT,
+                )
+            } else {
+                (
+                    if hov { theme::BG_ELEVATED } else { theme::BG_SURFACE },
+                    if hov { theme::BORDER_STRONG } else { theme::BORDER_SUBTLE },
+                    ac,
+                )
+            }
         } else {
             (
                 if hov { theme::BG_ELEVATED } else { theme::BG_SURFACE },
@@ -725,8 +734,8 @@ impl AppState {
                 theme::TEXT_PRIMARY,
             )
         };
-        c.fill_round_rect(r, dp(6.0, s), bg);
-        c.stroke_round_rect(r, dp(6.0, s), border, 1.0);
+        c.fill_round_rect(r, dp(8.0, s), bg);
+        c.stroke_round_rect(r, dp(8.0, s), border, 1.0);
         c.draw_text(lbl, r, self.fonts.small_bold, self.fonts.fmt_center_mid, fg);
         self.push_zone(r, act.clone(), true, false);
     }
@@ -744,7 +753,7 @@ impl AppState {
         let brand_r = RectF::new(lx + logo_sz + dp(10.0, s), dp(7.0, s), dp(128.0, s), dp(22.0, s));
         c.draw_text("AegisTriage", brand_r, self.fonts.title, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         c.draw_text(
-            "ELITE DFIR WORKSTATION",
+            "Endpoint DFIR",
             RectF::new(brand_r.x, dp(28.0, s), dp(148.0, s), dp(15.0, s)),
             self.fonts.tiny,
             self.fonts.fmt_left_mid,
@@ -783,29 +792,31 @@ impl AppState {
         self.draw_search_box(c, RectF::new(rx, btn_y, sw, btn_h));
         rx -= dp(14.0, s);
 
-        // Live severity KPI pills between logo and search box
+        // Quiet inline mono telemetry strip between rail and search box (zero glowing pills)
         if let Some(rep) = &self.report {
-            let mut mx = m.rail.right() + dp(12.0, s);
-            let pills = [
-                ("SCORE", format!("{}/100", rep.posture_score), score_color(rep.posture_score)),
-                ("CRIT", rep.count_critical.to_string(), theme::ACCENT_CRIMSON),
-                ("HIGH", rep.count_high.to_string(), theme::ACCENT_ORANGE),
-                ("MED", rep.count_medium.to_string(), theme::ACCENT_AMBER),
-                ("HOST", rep.host_name.clone(), theme::ACCENT_INDIGO),
+            let mut mx = m.rail.right() + dp(16.0, s);
+            let readouts = [
+                ("Score", format!("{}/100", rep.posture_score), score_color(rep.posture_score)),
+                ("Crit", rep.count_critical.to_string(), if rep.count_critical > 0 { theme::ACCENT_CRIMSON } else { theme::TEXT_MUTED }),
+                ("High", rep.count_high.to_string(), if rep.count_high > 0 { theme::ACCENT_ORANGE } else { theme::TEXT_MUTED }),
+                ("Med", rep.count_medium.to_string(), theme::TEXT_SECONDARY),
+                ("Host", rep.host_name.clone(), theme::TEXT_PRIMARY),
             ];
             let ph = dp(24.0, s);
             let py = (m.top_bar.height - ph) * 0.5;
-            for (k, v, col) in pills {
-                let lbl = format!("{}  {}", k, v);
-                let pw = c.measure_text_width(&lbl, self.fonts.small_bold, self.fonts.fmt_left_mid) + dp(20.0, s);
-                if mx + pw > rx {
+            for (idx, (k, v, col)) in readouts.iter().enumerate() {
+                let kw = c.measure_text_width(k, self.fonts.tiny, self.fonts.fmt_left_mid) + dp(6.0, s);
+                let vw = c.measure_text_width(v, self.fonts.mono, self.fonts.fmt_left_mid) + dp(6.0, s);
+                let need = kw + vw + dp(18.0, s);
+                if mx + need > rx {
                     break;
                 }
-                let pr = RectF::new(mx, py, pw, ph);
-                c.fill_round_rect(pr, dp(5.0, s), theme::BG_SURFACE);
-                c.fill_circle(pr.x + dp(9.0, s), pr.y + pr.height * 0.5, dp(3.0, s), col);
-                c.draw_text(&lbl, RectF::new(pr.x + dp(16.0, s), pr.y, pr.width - dp(18.0, s), pr.height), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
-                mx += pw + dp(6.0, s);
+                if idx > 0 {
+                    c.draw_line(mx - dp(9.0, s), py + dp(5.0, s), mx - dp(9.0, s), py + ph - dp(5.0, s), theme::BORDER_SUBTLE, 1.0);
+                }
+                c.draw_text(k, RectF::new(mx, py, kw, ph), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+                c.draw_text(v, RectF::new(mx + kw, py, vw + dp(4.0, s), ph), self.fonts.mono, self.fonts.fmt_left_mid, *col);
+                mx += need;
             }
         }
     }
@@ -815,10 +826,10 @@ impl AppState {
         c.fill_rect(m.rail, theme::BG_NAV);
         c.draw_line(m.rail.right() - 1.0, m.rail.y, m.rail.right() - 1.0, m.rail.bottom(), theme::BORDER_SUBTLE, 1.0);
 
-        let pad = dp(10.0, s);
+        let pad = dp(12.0, s);
         let item_w = m.rail.width - pad * 2.0;
         let item_h = dp(32.0, s);
-        let mut y = m.rail.y + dp(12.0, s);
+        let mut y = m.rail.y + dp(14.0, s);
 
         let (cnt_evt, cnt_pers, cnt_proc, cnt_mem, cnt_art, cnt_ioc) = (
             self.report.as_ref().map(|r| r.event_alerts.len()).unwrap_or(0),
@@ -829,35 +840,35 @@ impl AppState {
             self.ioc_summary.as_ref().map(|s| s.hits.len()).unwrap_or(0),
         );
 
-        let groups: [(&str, &[(ViewTab, &str, Option<(usize, u32)>)]); 3] = [
+        let groups: [(&str, &[(ViewTab, &str, Option<usize>)]); 3] = [
             (
-                "TRIAGE & LOGS",
+                "Triage & logs",
                 &[
                     (ViewTab::Posture, "1", None),
-                    (ViewTab::EventLogs, "2", Some((cnt_evt, theme::ACCENT_AMBER))),
+                    (ViewTab::EventLogs, "2", Some(cnt_evt)),
                 ],
             ),
             (
-                "LIVE THREAT HUNT",
+                "Live threat hunt",
                 &[
-                    (ViewTab::Persistence, "3", Some((cnt_pers, theme::ACCENT_INDIGO))),
-                    (ViewTab::ProcessHunt, "4", Some((cnt_proc, theme::ACCENT_CYAN))),
-                    (ViewTab::MemoryHunt, "5", Some((cnt_mem, theme::ACCENT_ORANGE))),
-                    (ViewTab::Artifacts, "6", Some((cnt_art, theme::ACCENT_EMERALD))),
+                    (ViewTab::Persistence, "3", Some(cnt_pers)),
+                    (ViewTab::ProcessHunt, "4", Some(cnt_proc)),
+                    (ViewTab::MemoryHunt, "5", Some(cnt_mem)),
+                    (ViewTab::Artifacts, "6", Some(cnt_art)),
                 ],
             ),
             (
-                "BINARY & IOC LAB",
+                "Binary & IOC lab",
                 &[
                     (ViewTab::PeForensics, "7", None),
-                    (ViewTab::IocScanner, "8", Some((cnt_ioc, theme::ACCENT_CRIMSON))),
+                    (ViewTab::IocScanner, "8", Some(cnt_ioc)),
                 ],
             ),
         ];
 
         for (g_idx, (section_lbl, items)) in groups.iter().enumerate() {
             if g_idx > 0 {
-                y += dp(10.0, s);
+                y += dp(16.0, s);
             }
             c.draw_text(
                 section_lbl,
@@ -866,7 +877,7 @@ impl AppState {
                 self.fonts.fmt_left_mid,
                 theme::TEXT_MUTED,
             );
-            y += dp(20.0, s);
+            y += dp(22.0, s);
 
             for &(tab, key_num, badge_opt) in *items {
                 let r = RectF::new(pad, y, item_w, item_h);
@@ -875,21 +886,22 @@ impl AppState {
                 let hov = self.is_hovered(&act);
 
                 if active {
-                    c.fill_round_rect(r, dp(7.0, s), theme::BG_SELECTED);
-                    c.stroke_round_rect(r, dp(7.0, s), with_alpha(theme::ACCENT_INDIGO, 175), 1.0);
-                    // Left luminous active indicator stripe
+                    c.fill_round_rect(r, dp(8.0, s), theme::BG_ELEVATED);
+                    c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_STRONG, 1.0);
+                    // Subtle clinical teal active bar
                     c.fill_round_rect(
-                        RectF::new(r.x + dp(3.0, s), r.y + dp(6.0, s), dp(3.0, s), r.height - dp(12.0, s)),
-                        dp(1.5, s),
+                        RectF::new(r.x + dp(3.0, s), r.y + dp(7.0, s), dp(2.5, s), r.height - dp(14.0, s)),
+                        dp(1.2, s),
                         theme::ACCENT_INDIGO,
                     );
                 } else if hov {
-                    c.fill_round_rect(r, dp(7.0, s), theme::BG_ELEVATED);
+                    c.fill_round_rect(r, dp(8.0, s), theme::BG_SURFACE);
                 }
 
-                // Key shortcut micro-tag
-                let kr = RectF::new(r.x + dp(10.0, s), r.y + dp(7.0, s), dp(17.0, s), dp(18.0, s));
+                // Signature tactile keycap
+                let kr = RectF::new(r.x + dp(10.0, s), r.y + dp(7.0, s), dp(18.0, s), dp(18.0, s));
                 c.fill_round_rect(kr, dp(4.0, s), theme::BG_BASE);
+                c.stroke_round_rect(kr, dp(4.0, s), theme::BORDER_SUBTLE, 1.0);
                 c.draw_text(
                     key_num,
                     kr,
@@ -898,20 +910,25 @@ impl AppState {
                     if active { theme::ACCENT_INDIGO } else { theme::TEXT_MUTED },
                 );
 
-                let badge_space = if badge_opt.is_some() { dp(36.0, s) } else { dp(6.0, s) };
+                let badge_space = if badge_opt.is_some() { dp(34.0, s) } else { dp(6.0, s) };
                 c.draw_text(
                     tab.label(),
-                    RectF::new(r.x + dp(32.0, s), r.y, (r.width - dp(34.0, s) - badge_space).max(40.0), r.height),
+                    RectF::new(r.x + dp(34.0, s), r.y, (r.width - dp(36.0, s) - badge_space).max(40.0), r.height),
                     if active { self.fonts.small_bold } else { self.fonts.small },
                     self.fonts.fmt_left_mid,
                     if active { theme::TEXT_PRIMARY } else if hov { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
                 );
 
-                if let Some((cnt, bcol)) = badge_opt {
-                    let br = RectF::new(r.right() - dp(34.0, s), r.y + dp(7.0, s), dp(28.0, s), dp(18.0, s));
-                    let col = if cnt > 0 { bcol } else { theme::TEXT_MUTED };
-                    c.fill_round_rect(br, dp(9.0, s), with_alpha(col, if cnt > 0 { 32 } else { 18 }));
-                    c.draw_text(&cnt.to_string(), br, self.fonts.tiny, self.fonts.fmt_center_mid, col);
+                // Quiet mono count (no glowing colored pills)
+                if let Some(cnt) = badge_opt {
+                    let br = RectF::new(r.right() - dp(34.0, s), r.y, dp(28.0, s), r.height);
+                    c.draw_text(
+                        &cnt.to_string(),
+                        br,
+                        self.fonts.mono_small,
+                        self.fonts.fmt_right_mid,
+                        if active { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+                    );
                 }
 
                 self.push_zone(r, act, true, false);
@@ -919,25 +936,25 @@ impl AppState {
             }
         }
 
-        // Bottom Defender Mode Card inside Rail
-        let foot_h = dp(58.0, s);
-        let foot = RectF::new(pad, m.rail.bottom() - foot_h - dp(10.0, s), item_w, foot_h);
-        if foot.y > y + dp(10.0, s) {
+        // Bottom quiet Read-only hardware indicator inside Rail
+        let foot_h = dp(52.0, s);
+        let foot = RectF::new(pad, m.rail.bottom() - foot_h - dp(12.0, s), item_w, foot_h);
+        if foot.y > y + dp(12.0, s) {
             c.fill_round_rect(foot, dp(8.0, s), theme::BG_SURFACE);
             c.stroke_round_rect(foot, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
-            c.fill_circle(foot.x + dp(12.0, s), foot.y + dp(18.0, s), dp(4.0, s), theme::ACCENT_EMERALD);
-            c.draw_text("READ-ONLY MODE", RectF::new(foot.x + dp(21.0, s), foot.y + dp(9.0, s), foot.width - dp(26.0, s), dp(18.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::ACCENT_EMERALD);
-            c.draw_text("Zero disk/registry writes", RectF::new(foot.x + dp(10.0, s), foot.y + dp(29.0, s), foot.width - dp(18.0, s), dp(18.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+            c.fill_circle(foot.x + dp(12.0, s), foot.y + dp(17.0, s), dp(3.5, s), theme::ACCENT_EMERALD);
+            c.draw_text("Read-only mode", RectF::new(foot.x + dp(22.0, s), foot.y + dp(8.0, s), foot.width - dp(28.0, s), dp(18.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+            c.draw_text("No disk or registry writes", RectF::new(foot.x + dp(10.0, s), foot.y + dp(27.0, s), foot.width - dp(18.0, s), dp(16.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
         }
     }
 
     fn draw_search_box(&mut self, c: &Canvas, rect: RectF) {
         let s = self.scale;
         let hov = self.is_hovered(&HitAction::SearchBox);
-        let bg = if self.search_focused { 0xFF0A1020 } else if hov { theme::BG_ELEVATED } else { theme::BG_SURFACE };
+        let bg = if self.search_focused { theme::BG_BASE } else if hov { theme::BG_ELEVATED } else { theme::BG_SURFACE };
         let bdr = if self.search_focused { theme::BORDER_FOCUS } else if hov { theme::BORDER_STRONG } else { theme::BORDER_SUBTLE };
-        c.fill_round_rect(rect, dp(6.0, s), bg);
-        c.stroke_round_rect(rect, dp(6.0, s), bdr, if self.search_focused { 1.4 } else { 1.0 });
+        c.fill_round_rect(rect, dp(8.0, s), bg);
+        c.stroke_round_rect(rect, dp(8.0, s), bdr, if self.search_focused { 1.4 } else { 1.0 });
         c.draw_search_icon(
             rect.x + dp(14.0, s),
             rect.y + rect.height * 0.5,
@@ -951,7 +968,7 @@ impl AppState {
         if has_txt {
             c.draw_text(&self.search_query, tr, self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         } else {
-            c.draw_text("Filter name, hash, MITRE (Ctrl+F)", tr, self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+            c.draw_text("Search name, hash, MITRE", tr, self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
         }
 
         if self.search_focused && (self.anim_started.elapsed().as_millis() / 530) % 2 == 0 {
@@ -992,85 +1009,88 @@ impl AppState {
         let s = self.scale;
         let Some(rep) = self.report.clone() else { return; };
 
-        let pad = m.pad;
-        let gap = dp(10.0, s);
+        // Asymmetric editorial proportions: 29% Posture Ring + 41% Findings Matrix + 30% Active Telemetry
+        let pad = dp(16.0, s);
+        let gap = dp(12.0, s);
         let inner_w = m.body.width - pad * 2.0;
-        let top_h = dp(148.0, s);
+        let top_h = dp(152.0, s);
         let top_y = m.body.y + pad;
 
-        let card_w = (inner_w - gap * 2.0) / 3.0;
-        let r1 = RectF::new(m.body.x + pad, top_y, card_w, top_h);
-        let r2 = RectF::new(r1.right() + gap, top_y, card_w, top_h);
-        let r3 = RectF::new(r2.right() + gap, top_y, inner_w - card_w * 2.0 - gap * 2.0, top_h);
+        let w1 = (inner_w - gap * 2.0) * 0.29;
+        let w2 = (inner_w - gap * 2.0) * 0.41;
+        let r1 = RectF::new(m.body.x + pad, top_y, w1, top_h);
+        let r2 = RectF::new(r1.right() + gap, top_y, w2, top_h);
+        let r3 = RectF::new(r2.right() + gap, top_y, inner_w - w1 - w2 - gap * 2.0, top_h);
 
-        let p = dp(14.0, s);
-        c.fill_round_rect(r1, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(r1, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("HARDENING POSTURE SCORE", RectF::new(r1.x + p, r1.y + dp(10.0, s), r1.width - p * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        let p = dp(16.0, s);
+        c.fill_round_rect(r1, dp(12.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(r1, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
+        c.draw_text("Hardening posture", RectF::new(r1.x + p, r1.y + dp(11.0, s), r1.width - p * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let gr = dp(38.0, s);
-        let gcx = r1.x + p + gr + dp(4.0, s);
-        let gcy = r1.y + dp(34.0, s) + gr + dp(6.0, s);
+        let gcx = r1.x + p + gr + dp(2.0, s);
+        let gcy = r1.y + dp(38.0, s) + gr + dp(4.0, s);
         let sc_col = score_color(rep.posture_score);
-        c.draw_ring_gauge(gcx, gcy, gr, dp(7.0, s), rep.posture_score as f32, 0xFF1E293B, sc_col);
+        c.draw_ring_gauge(gcx, gcy, gr, dp(6.5, s), rep.posture_score as f32, theme::BG_ELEVATED, sc_col);
         c.draw_text(&format!("{}", rep.posture_score), RectF::new(gcx - gr, gcy - dp(12.0, s), gr * 2.0, dp(24.0, s)), self.fonts.gauge, self.fonts.fmt_center_mid, theme::TEXT_PRIMARY);
-        let ix = gcx + gr + dp(16.0, s);
+        let ix = gcx + gr + dp(14.0, s);
         let iw = (r1.right() - p - ix).max(40.0);
-        let grade = if rep.posture_score >= 85 { "Hardened Baseline" } else if rep.posture_score >= 65 { "Moderate Hardening" } else { "Action Recommended" };
-        c.draw_text(grade, RectF::new(ix, gcy - dp(24.0, s), iw, dp(20.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, sc_col);
-        c.draw_text(&format!("{} of {} controls passing", rep.count_pass, rep.posture_checks.len()), RectF::new(ix, gcy - dp(2.0, s), iw, dp(16.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
-        c.draw_text(&format!("Full suite: {} ms", rep.duration_ms), RectF::new(ix, gcy + dp(16.0, s), iw, dp(16.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        let grade = if rep.posture_score >= 85 { "Hardened" } else if rep.posture_score >= 65 { "Moderate" } else { "Exposed" };
+        c.draw_text(grade, RectF::new(ix, gcy - dp(24.0, s), iw, dp(20.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+        c.draw_text(&format!("{} of {} passing", rep.count_pass, rep.posture_checks.len()), RectF::new(ix, gcy - dp(2.0, s), iw, dp(16.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
+        c.draw_text(&format!("Sweep {} ms", rep.duration_ms), RectF::new(ix, gcy + dp(16.0, s), iw, dp(16.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
 
-        // Card 2: Severity Matrix
-        c.fill_round_rect(r2, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(r2, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("ALL-MODULE FINDINGS MATRIX", RectF::new(r2.x + p, r2.y + dp(10.0, s), r2.width - p * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        // Card 2: Findings Summary (quiet neutral hairline tiles, semantic ink only on numbers)
+        c.fill_round_rect(r2, dp(12.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(r2, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
+        c.draw_text("Findings summary", RectF::new(r2.x + p, r2.y + dp(11.0, s), r2.width - p * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let sev_items = [
-            ("CRITICAL", rep.count_critical, theme::ACCENT_CRIMSON),
-            ("HIGH", rep.count_high, theme::ACCENT_ORANGE),
-            ("MEDIUM", rep.count_medium, theme::ACCENT_AMBER),
-            ("PASS", rep.count_pass, theme::ACCENT_EMERALD),
+            ("Critical", rep.count_critical, theme::ACCENT_CRIMSON),
+            ("High", rep.count_high, theme::ACCENT_ORANGE),
+            ("Medium", rep.count_medium, theme::ACCENT_AMBER),
+            ("Pass", rep.count_pass, theme::ACCENT_EMERALD),
         ];
-        let tile_w = (r2.width - p * 2.0 - dp(18.0, s)) / 4.0;
-        let tile_y = r2.y + dp(34.0, s);
+        let tile_w = (r2.width - p * 2.0 - dp(24.0, s)) / 4.0;
+        let tile_y = r2.y + dp(38.0, s);
         let tile_h = dp(64.0, s);
         for (i, (lbl, cnt, col)) in sev_items.iter().enumerate() {
-            let tr = RectF::new(r2.x + p + i as f32 * (tile_w + dp(6.0, s)), tile_y, tile_w, tile_h);
-            c.fill_round_rect(tr, dp(7.0, s), theme::BG_BASE);
-            c.stroke_round_rect(tr, dp(7.0, s), with_alpha(*col, 95), 1.0);
-            c.draw_text(&cnt.to_string(), RectF::new(tr.x, tr.y + dp(8.0, s), tr.width, dp(28.0, s)), self.fonts.hero, self.fonts.fmt_center_mid, *col);
-            c.draw_text(lbl, RectF::new(tr.x, tr.y + dp(40.0, s), tr.width, dp(16.0, s)), self.fonts.tiny, self.fonts.fmt_center_mid, theme::TEXT_SECONDARY);
+            let tr = RectF::new(r2.x + p + i as f32 * (tile_w + dp(8.0, s)), tile_y, tile_w, tile_h);
+            c.fill_round_rect(tr, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(tr, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
+            c.draw_text(&cnt.to_string(), RectF::new(tr.x, tr.y + dp(8.0, s), tr.width, dp(28.0, s)), self.fonts.hero, self.fonts.fmt_center_mid, if *cnt > 0 { *col } else { theme::TEXT_MUTED });
+            c.draw_text(lbl, RectF::new(tr.x, tr.y + dp(40.0, s), tr.width, dp(16.0, s)), self.fonts.tiny, self.fonts.fmt_center_mid, theme::TEXT_MUTED);
         }
-        let bar_r = RectF::new(r2.x + p, r2.bottom() - dp(24.0, s), r2.width - p * 2.0, dp(8.0, s));
-        c.fill_round_rect(bar_r, dp(4.0, s), theme::BG_BASE);
+        let bar_r = RectF::new(r2.x + p, r2.bottom() - dp(22.0, s), r2.width - p * 2.0, dp(6.0, s));
+        c.fill_round_rect(bar_r, dp(3.0, s), theme::BG_BASE);
         let tot = (rep.count_critical + rep.count_high + rep.count_medium + rep.count_pass).max(1) as f32;
         let mut bx = bar_r.x;
         for (_, cnt, col) in sev_items {
             if cnt > 0 {
                 let sw = ((cnt as f32 / tot) * bar_r.width).max(dp(4.0, s)).min(bar_r.right() - bx);
-                c.fill_round_rect(RectF::new(bx, bar_r.y, sw - 1.0, bar_r.height), dp(3.0, s), col);
+                c.fill_round_rect(RectF::new(bx, bar_r.y, sw - 1.5, bar_r.height), dp(3.0, s), col);
                 bx += sw;
             }
         }
 
-        // Card 3: Elite Module Quick-Jump
-        c.fill_round_rect(r3, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(r3, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("ACTIVE HUNT TELEMETRY", RectF::new(r3.x + p, r3.y + dp(10.0, s), r3.width - p * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        // Card 3: Active Hunt Quick-Jump
+        c.fill_round_rect(r3, dp(12.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(r3, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
+        c.draw_text("Active telemetry", RectF::new(r3.x + p, r3.y + dp(11.0, s), r3.width - p * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let cov_rows = [
-            ("Event Log Alerts", format!("{} hits (wevtapi)", rep.event_alerts.len()), theme::ACCENT_AMBER, ViewTab::EventLogs),
-            ("Memory & DLLs", format!("{} RWX / sideload", rep.memory_findings.len()), theme::ACCENT_ORANGE, ViewTab::MemoryHunt),
-            ("Deep Artifacts", format!("{} tasks/pipes/ADS", rep.artifacts.len()), theme::ACCENT_EMERALD, ViewTab::Artifacts),
+            ("Event log alerts", format!("{} hits", rep.event_alerts.len()), theme::ACCENT_INDIGO, ViewTab::EventLogs),
+            ("Memory & DLLs", format!("{} regions", rep.memory_findings.len()), theme::ACCENT_ORANGE, ViewTab::MemoryHunt),
+            ("Deep artifacts", format!("{} items", rep.artifacts.len()), theme::ACCENT_CYAN, ViewTab::Artifacts),
         ];
-        let mut cy = r3.y + dp(32.0, s);
+        let mut cy = r3.y + dp(36.0, s);
         let rh = dp(32.0, s);
         for (k, v, col, tab) in cov_rows {
             let rr = RectF::new(r3.x + p, cy, r3.width - p * 2.0, rh);
             let act = HitAction::Tab(tab);
             let hov = self.is_hovered(&act);
-            c.fill_round_rect(rr, dp(6.0, s), if hov { theme::BG_ELEVATED } else { theme::BG_BASE });
-            c.fill_circle(rr.x + dp(10.0, s), rr.y + rr.height * 0.5, dp(3.5, s), col);
-            c.draw_text(k, RectF::new(rr.x + dp(20.0, s), rr.y, rr.width * 0.48, rr.height), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
-            c.draw_text(&v, RectF::new(rr.x + rr.width * 0.46, rr.y, rr.width * 0.54 - dp(10.0, s), rr.height), self.fonts.tiny, self.fonts.fmt_right_mid, col);
+            c.fill_round_rect(rr, dp(8.0, s), if hov { theme::BG_ELEVATED } else { theme::BG_BASE });
+            c.stroke_round_rect(rr, dp(8.0, s), if hov { theme::BORDER_STRONG } else { theme::BORDER_SUBTLE }, 1.0);
+            c.fill_circle(rr.x + dp(11.0, s), rr.y + rr.height * 0.5, dp(3.0, s), col);
+            c.draw_text(k, RectF::new(rr.x + dp(21.0, s), rr.y, rr.width * 0.55, rr.height), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+            c.draw_text(&v, RectF::new(rr.x + rr.width * 0.52, rr.y, rr.width * 0.48 - dp(10.0, s), rr.height), self.fonts.mono_small, self.fonts.fmt_right_mid, theme::TEXT_SECONDARY);
             self.push_zone(rr, act, true, false);
             cy += rh + dp(5.0, s);
         }
@@ -1116,7 +1136,7 @@ impl AppState {
             ("Security Control", c_ctrl),
             ("Observed State", c_stat),
             ("ATT&CK", c_mitre),
-            ("Evidence & Defender Remediation", c_det),
+            ("Evidence & Remediation (click row to copy remediation)", c_det),
         ] {
             c.draw_text(lbl, RectF::new(cx, hdr_r.y, cw - dp(6.0, s), hdr_h), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
             cx += cw;
@@ -1130,11 +1150,16 @@ impl AppState {
         let vis = (list_r.height / row_h).ceil() as usize + 2;
         for (i, ck) in rows.iter().enumerate().skip(first).take(vis) {
             let y = list_r.y + i as f32 * row_h - self.scroll_y;
-            c.fill_rect(RectF::new(list_r.x, y, list_r.width, row_h), if i % 2 == 1 { theme::BG_SURFACE_ALT } else { theme::BG_SURFACE });
+            let rr = RectF::new(list_r.x, y, list_r.width, row_h);
+            let act = HitAction::CopyText(
+                format!("[{}] {} — {}", ck.id, ck.title, ck.remediation),
+                format!("Copied remediation for {}", ck.id),
+            );
+            c.fill_rect(rr, if self.is_hovered(&act) { theme::BG_ELEVATED } else if i % 2 == 1 { theme::BG_SURFACE_ALT } else { theme::BG_SURFACE });
 
             let mut x = panel.x + dp(10.0, s);
-            let sb = RectF::new(x, y + dp(10.0, s), dp(66.0, s), dp(20.0, s));
-            c.fill_round_rect(sb, dp(10.0, s), with_alpha(ck.severity.accent(), 36));
+            let sb = RectF::new(x, y + dp(10.0, s), dp(64.0, s), dp(20.0, s));
+            c.fill_round_rect(sb, dp(4.0, s), with_alpha(ck.severity.accent(), 24));
             c.draw_text(ck.severity.label(), sb, self.fonts.tiny, self.fonts.fmt_center_mid, ck.severity.accent());
             x += c_sev;
             c.draw_text(ck.id, RectF::new(x, y, c_id - dp(6.0, s), row_h), self.fonts.mono, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
@@ -1147,6 +1172,12 @@ impl AppState {
             x += c_mitre;
             c.draw_text(&ck.detail, RectF::new(x, y + dp(4.0, s), c_det - dp(10.0, s), dp(16.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
             c.draw_text(ck.remediation, RectF::new(x, y + dp(20.0, s), c_det - dp(10.0, s), dp(15.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+
+            let y0 = rr.y.max(list_r.y);
+            let y1 = rr.bottom().min(list_r.bottom());
+            if y1 > y0 {
+                self.push_zone(RectF::new(rr.x, y0, rr.width, y1 - y0), act, true, false);
+            }
         }
         c.reset_clip();
         self.draw_scrollbar(c);
@@ -1177,10 +1208,9 @@ impl AppState {
             let pr = RectF::new(px, pill_y, pw, pill_h);
             let act = HitAction::EvtFilter(*filt);
             let active = self.evt_filter == *filt;
-            let ac = if *filt == EvtFilter::HighCrit { theme::ACCENT_CRIMSON } else { theme::ACCENT_INDIGO };
-            c.fill_round_rect(pr, dp(13.0, s), if active { with_alpha(ac, 48) } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-            c.stroke_round_rect(pr, dp(13.0, s), if active { ac } else { theme::BORDER_SUBTLE }, 1.0);
-            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { ac } else { theme::TEXT_SECONDARY });
+            c.fill_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY });
             self.push_zone(pr, act, true, false);
             px += pw + dp(6.0, s);
         }
@@ -1288,37 +1318,38 @@ impl AppState {
         let pad = dp(14.0, s);
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("EVENT LOG INSPECTOR", RectF::new(panel.x + pad, panel.y + dp(11.0, s), panel.width - pad * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Event inspector", RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let Some(ev) = ev_opt else { return; };
 
         let w = panel.width - pad * 2.0;
-        let mut y = panel.y + dp(32.0, s);
+        let mut y = panel.y + dp(34.0, s);
         c.draw_text(&format!("Event ID {} ({})", ev.event_id, ev.channel), RectF::new(panel.x + pad, y, w - dp(76.0, s), dp(22.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         let mb = RectF::new(panel.right() - pad - dp(72.0, s), y + 1.0, dp(72.0, s), dp(19.0, s));
-        c.fill_round_rect(mb, dp(9.0, s), with_alpha(theme::ACCENT_INDIGO, 38));
-        c.draw_text(ev.mitre, mb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
+        c.fill_round_rect(mb, dp(4.0, s), theme::BG_ELEVATED);
+        c.draw_text(ev.mitre, mb, self.fonts.mono_small, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
         y += dp(28.0, s);
 
         let btn_area = dp(48.0, s);
         let avail_bottom = panel.bottom() - btn_area;
 
         let fields: [(&str, String, f32, bool); 4] = [
-            ("TIMESTAMP (UTC)", ev.timestamp.clone(), dp(42.0, s), false),
-            ("ALERT", ev.title.clone(), dp(54.0, s), false),
-            ("PARSED SUMMARY", ev.summary.clone(), dp(116.0, s), false),
-            ("RAW XML EXCERPT", ev.raw_excerpt.clone(), (avail_bottom - y - dp(230.0, s)).max(dp(96.0, s)), true),
+            ("Timestamp (UTC)", ev.timestamp.clone(), dp(42.0, s), false),
+            ("Alert", ev.title.clone(), dp(54.0, s), false),
+            ("Parsed summary", ev.summary.clone(), dp(116.0, s), false),
+            ("Raw XML excerpt", ev.raw_excerpt.clone(), (avail_bottom - y - dp(230.0, s)).max(dp(96.0, s)), true),
         ];
         for (k, v, card_h, is_mono) in fields {
             let h = card_h.min((avail_bottom - y - dp(6.0, s)).max(0.0));
             if h < dp(36.0, s) { break; }
             let r = RectF::new(panel.x + pad, y, w, h);
-            c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
+            c.fill_round_rect(r, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
             c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(4.0, s), r.width - dp(16.0, s), dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
             let body_r = RectF::new(r.x + dp(9.0, s), r.y + dp(20.0, s), r.width - dp(18.0, s), (r.height - dp(24.0, s)).max(dp(16.0, s)));
             c.draw_text(
                 &v,
                 body_r,
-                if is_mono { self.fonts.mono_small } else if k == "TIMESTAMP (UTC)" { self.fonts.small_bold } else { self.fonts.small },
+                if is_mono { self.fonts.mono_small } else if k == "Timestamp (UTC)" { self.fonts.small_bold } else { self.fonts.small },
                 self.fonts.fmt_left_wrap,
                 if is_mono { theme::TEXT_SECONDARY } else { theme::TEXT_PRIMARY },
             );
@@ -1326,7 +1357,7 @@ impl AppState {
         }
 
         let btn_r = RectF::new(panel.x + pad, panel.bottom() - pad - dp(30.0, s), w, dp(30.0, s));
-        self.draw_button(c, btn_r, "Copy Event Detail", &HitAction::CopyText(format!("[{}] Event {} {} - {}", ev.timestamp, ev.event_id, ev.title, ev.summary), "Event alert copied".into()), Some(theme::ACCENT_CYAN));
+        self.draw_button(c, btn_r, "Copy event detail", &HitAction::CopyText(format!("[{}] Event {} {} - {}", ev.timestamp, ev.event_id, ev.title, ev.summary), "Event alert copied".into()), Some(theme::ACCENT_INDIGO));
     }
 
     // ---------- TAB 3: PERSISTENCE HUNTER ----------
@@ -1380,14 +1411,9 @@ impl AppState {
             let pr = RectF::new(px, pill_y, pw, pill_h);
             let act = HitAction::PersistFilter(*filt);
             let active = self.persist_filter == *filt;
-            let ac = match filt {
-                PersistFilter::Flagged => theme::ACCENT_ORANGE,
-                PersistFilter::Unsigned => theme::ACCENT_AMBER,
-                _ => theme::ACCENT_INDIGO,
-            };
-            c.fill_round_rect(pr, dp(13.0, s), if active { with_alpha(ac, 48) } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-            c.stroke_round_rect(pr, dp(13.0, s), if active { ac } else { theme::BORDER_SUBTLE }, 1.0);
-            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { ac } else { theme::TEXT_SECONDARY });
+            c.fill_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY });
             self.push_zone(pr, act, true, false);
             px += pw + dp(6.0, s);
         }
@@ -1469,32 +1495,33 @@ impl AppState {
         let pad = dp(14.0, s);
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("PERSISTENCE FORENSIC INSPECTOR", RectF::new(panel.x + pad, panel.y + dp(11.0, s), panel.width - pad * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Persistence inspector", RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let Some(p) = item_opt else { return; };
 
         let w = panel.width - pad * 2.0;
-        let mut y = panel.y + dp(32.0, s);
+        let mut y = panel.y + dp(34.0, s);
         c.draw_text(&p.name, RectF::new(panel.x + pad, y, w - dp(76.0, s), dp(22.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         let mb = RectF::new(panel.right() - pad - dp(72.0, s), y + 1.0, dp(72.0, s), dp(19.0, s));
-        c.fill_round_rect(mb, dp(9.0, s), with_alpha(theme::ACCENT_INDIGO, 38));
-        c.draw_text(p.mitre, mb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
+        c.fill_round_rect(mb, dp(4.0, s), theme::BG_ELEVATED);
+        c.draw_text(p.mitre, mb, self.fonts.mono_small, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
         y += dp(28.0, s);
 
         let signer_txt = if p.signature.signer.is_empty() { p.signature.status.label().to_string() } else { format!("{} ({})", p.signature.status.label(), p.signature.signer) };
         let rows = [
-            ("REGISTRY / LOCATION", p.location.clone(), false),
-            ("AUTHENTICODE TRUST", signer_txt, false),
-            ("ASSESSMENT", p.reason.clone(), false),
-            ("RAW COMMAND", p.raw_command.clone(), true),
-            ("SHA-256 HASH", if p.sha256.is_empty() { "Unavailable".into() } else { p.sha256.clone() }, false),
+            ("Location", p.location.clone(), false),
+            ("Authenticode trust", signer_txt, false),
+            ("Assessment", p.reason.clone(), false),
+            ("Command", p.raw_command.clone(), true),
+            ("SHA-256", if p.sha256.is_empty() { "Unavailable".into() } else { p.sha256.clone() }, false),
         ];
         let card_h = dp(38.0, s);
         for (k, v, is_path) in rows {
             if y + card_h > panel.bottom() - dp(96.0, s) { break; }
             let r = RectF::new(panel.x + pad, y, w, card_h);
-            c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
+            c.fill_round_rect(r, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
             c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(3.0, s), r.width - dp(16.0, s), dp(13.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
-            c.draw_text(&v, RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(16.0, s)), if k == "SHA-256 HASH" { self.fonts.mono_small } else { self.fonts.small_bold }, if is_path { self.fonts.fmt_path_mid } else { self.fonts.fmt_left_mid }, if k == "AUTHENTICODE TRUST" { p.signature.status.accent() } else { theme::TEXT_PRIMARY });
+            c.draw_text(&v, RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(16.0, s)), if k == "SHA-256" { self.fonts.mono_small } else { self.fonts.small_bold }, if is_path { self.fonts.fmt_path_mid } else { self.fonts.fmt_left_mid }, if k == "Authenticode trust" { p.signature.status.accent() } else { theme::TEXT_PRIMARY });
             y += card_h + dp(6.0, s);
         }
 
@@ -1558,16 +1585,9 @@ impl AppState {
             let pr = RectF::new(px, pill_y, pw, pill_h);
             let act = HitAction::HuntFilter(*filt);
             let active = self.hunt_filter == *filt;
-            let ac = match filt {
-                HuntFilter::Flagged => theme::ACCENT_ORANGE,
-                HuntFilter::Unsigned => theme::ACCENT_AMBER,
-                HuntFilter::ExternalNet => theme::ACCENT_CYAN,
-                HuntFilter::Verified => theme::ACCENT_EMERALD,
-                HuntFilter::All => theme::ACCENT_INDIGO,
-            };
-            c.fill_round_rect(pr, dp(13.0, s), if active { with_alpha(ac, 48) } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-            c.stroke_round_rect(pr, dp(13.0, s), if active { ac } else { theme::BORDER_SUBTLE }, 1.0);
-            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { ac } else { theme::TEXT_SECONDARY });
+            c.fill_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY });
             self.push_zone(pr, act, true, false);
             px += pw + dp(6.0, s);
         }
@@ -1655,14 +1675,14 @@ impl AppState {
         let pad = dp(14.0, s);
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("PROCESS FORENSIC INSPECTOR", RectF::new(panel.x + pad, panel.y + dp(11.0, s), panel.width - pad * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Process inspector", RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let Some(pr) = item_opt else { return; };
 
         let w = panel.width - pad * 2.0;
-        let mut y = panel.y + dp(32.0, s);
+        let mut y = panel.y + dp(34.0, s);
         c.draw_text(&pr.name, RectF::new(panel.x + pad, y, w - dp(76.0, s), dp(22.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         let pb = RectF::new(panel.right() - pad - dp(72.0, s), y + 1.0, dp(72.0, s), dp(19.0, s));
-        c.fill_round_rect(pb, dp(9.0, s), with_alpha(pr.severity.accent(), 36));
+        c.fill_round_rect(pb, dp(4.0, s), with_alpha(pr.severity.accent(), 26));
         c.draw_text(pr.severity.label(), pb, self.fonts.tiny, self.fonts.fmt_center_mid, pr.severity.accent());
         y += dp(28.0, s);
 
@@ -1670,19 +1690,20 @@ impl AppState {
         let signer_txt = if pr.signature.signer.is_empty() { pr.signature.status.label().into() } else { format!("{} ({})", pr.signature.status.label(), pr.signature.signer) };
 
         let rows = [
-            ("PID / PARENT PID", format!("PID {}  •  Parent PID {}  •  MITRE {}", pr.pid, pr.ppid, pr.mitre)),
-            ("AUTHENTICODE TRUST", signer_txt),
-            ("ASSESSMENT", pr.reason.clone()),
-            ("EXTERNAL TCP PEERS", peers_txt),
-            ("SHA-256 HASH", if pr.sha256.is_empty() { "Protected".into() } else { pr.sha256.clone() }),
+            ("Process / parent", format!("PID {}  •  Parent PID {}  •  {}", pr.pid, pr.ppid, pr.mitre)),
+            ("Authenticode trust", signer_txt),
+            ("Assessment", pr.reason.clone()),
+            ("External TCP peers", peers_txt),
+            ("SHA-256", if pr.sha256.is_empty() { "Protected".into() } else { pr.sha256.clone() }),
         ];
         let card_h = dp(38.0, s);
         for (k, v) in rows {
             if y + card_h > panel.bottom() - dp(96.0, s) { break; }
             let r = RectF::new(panel.x + pad, y, w, card_h);
-            c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
+            c.fill_round_rect(r, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
             c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(3.0, s), r.width - dp(16.0, s), dp(13.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
-            c.draw_text(&v, RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(16.0, s)), if k == "SHA-256 HASH" { self.fonts.mono_small } else { self.fonts.small_bold }, self.fonts.fmt_left_mid, if k == "AUTHENTICODE TRUST" { pr.signature.status.accent() } else if k == "EXTERNAL TCP PEERS" && !pr.external_peers.is_empty() { theme::ACCENT_CYAN } else { theme::TEXT_PRIMARY });
+            c.draw_text(&v, RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(16.0, s)), if k == "SHA-256" { self.fonts.mono_small } else { self.fonts.small_bold }, self.fonts.fmt_left_mid, if k == "Authenticode trust" { pr.signature.status.accent() } else if k == "External TCP peers" && !pr.external_peers.is_empty() { theme::ACCENT_INDIGO } else { theme::TEXT_PRIMARY });
             y += card_h + dp(6.0, s);
         }
 
@@ -1719,10 +1740,9 @@ impl AppState {
             let pr = RectF::new(px, pill_y, pw, pill_h);
             let act = HitAction::MemFilter(*filt);
             let active = self.mem_filter == *filt;
-            let ac = if *filt == MemFilter::Flagged { theme::ACCENT_ORANGE } else { theme::ACCENT_INDIGO };
-            c.fill_round_rect(pr, dp(13.0, s), if active { with_alpha(ac, 48) } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-            c.stroke_round_rect(pr, dp(13.0, s), if active { ac } else { theme::BORDER_SUBTLE }, 1.0);
-            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { ac } else { theme::TEXT_SECONDARY });
+            c.fill_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY });
             self.push_zone(pr, act, true, false);
             px += pw + dp(6.0, s);
         }
@@ -1829,29 +1849,30 @@ impl AppState {
         let pad = dp(14.0, s);
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-        c.draw_text("MEMORY / MODULE INSPECTOR", RectF::new(panel.x + pad, panel.y + dp(11.0, s), panel.width - pad * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Memory & module inspector", RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         let Some(mf) = mf_opt else { return; };
 
         let w = panel.width - pad * 2.0;
-        let mut y = panel.y + dp(32.0, s);
+        let mut y = panel.y + dp(34.0, s);
         c.draw_text(&format!("{} (PID {})", mf.process_name, mf.pid), RectF::new(panel.x + pad, y, w - dp(76.0, s), dp(22.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         let mb = RectF::new(panel.right() - pad - dp(72.0, s), y + 1.0, dp(72.0, s), dp(19.0, s));
-        c.fill_round_rect(mb, dp(9.0, s), with_alpha(theme::ACCENT_INDIGO, 38));
-        c.draw_text(mf.mitre, mb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
+        c.fill_round_rect(mb, dp(4.0, s), theme::BG_ELEVATED);
+        c.draw_text(mf.mitre, mb, self.fonts.mono_small, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
         y += dp(28.0, s);
 
         let avail_bottom = panel.bottom() - dp(52.0, s);
         let fields: [(&str, String, f32, bool); 4] = [
-            ("DETECTION TYPE", format!("{}  •  Protection: {}", mf.kind, mf.protection), dp(42.0, s), false),
-            ("BASE ADDRESS / SIZE", format!("0x{:016X}  ({} KB)", mf.address, mf.region_size / 1024), dp(42.0, s), true),
-            ("FORENSIC ASSESSMENT", mf.reason.clone(), dp(84.0, s), false),
-            ("TARGET BINARY / DLL", mf.detail_path.clone(), dp(72.0, s), true),
+            ("Detection type", format!("{}  •  Protection: {}", mf.kind, mf.protection), dp(42.0, s), false),
+            ("Base address / size", format!("0x{:016X}  ({} KB)", mf.address, mf.region_size / 1024), dp(42.0, s), true),
+            ("Forensic assessment", mf.reason.clone(), dp(84.0, s), false),
+            ("Target binary / DLL", mf.detail_path.clone(), dp(72.0, s), true),
         ];
         for (k, v, card_h, is_mono) in fields {
             let h = card_h.min((avail_bottom - y - dp(6.0, s)).max(0.0));
             if h < dp(36.0, s) { break; }
             let r = RectF::new(panel.x + pad, y, w, h);
-            c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
+            c.fill_round_rect(r, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
             c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(4.0, s), r.width - dp(16.0, s), dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
             c.draw_text(
                 &v,
@@ -1897,10 +1918,9 @@ impl AppState {
             let pr = RectF::new(px, pill_y, pw, pill_h);
             let act = HitAction::ArtFilter(*filt);
             let active = self.art_filter == *filt;
-            let ac = if *filt == ArtFilter::Flagged || *filt == ArtFilter::Exclusions { theme::ACCENT_ORANGE } else { theme::ACCENT_INDIGO };
-            c.fill_round_rect(pr, dp(13.0, s), if active { with_alpha(ac, 48) } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
-            c.stroke_round_rect(pr, dp(13.0, s), if active { ac } else { theme::BORDER_SUBTLE }, 1.0);
-            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { ac } else { theme::TEXT_SECONDARY });
+            c.fill_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else if self.is_hovered(&act) { theme::BG_ELEVATED } else { theme::BG_SURFACE });
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(&lbl, pr, if active { self.fonts.small_bold } else { self.fonts.small }, self.fonts.fmt_center_mid, if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY });
             self.push_zone(pr, act, true, false);
             px += pw + dp(5.0, s);
         }
@@ -1931,7 +1951,10 @@ impl AppState {
             .collect();
 
         let cy = pill_y + pill_h + dp(10.0, s);
-        let panel = RectF::new(m.body.x + m.pad, cy, m.body.width - m.pad * 2.0, (m.body.bottom() - m.pad - cy).max(80.0));
+        let ch = (m.body.bottom() - m.pad - cy).max(80.0);
+        let side_w = dp(312.0, s).min(m.body.width * 0.30).max(dp(248.0, s));
+        let panel = RectF::new(m.body.x + m.pad, cy, (m.body.width - side_w - m.pad * 3.0).max(200.0), ch);
+        let side_p = RectF::new(panel.right() + m.pad, cy, side_w, ch);
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
@@ -1943,14 +1966,14 @@ impl AppState {
         c.fill_rect(hdr_r, theme::BG_CHROME);
         c.draw_line(panel.x, hdr_r.bottom(), panel.right(), hdr_r.bottom(), theme::BORDER_SUBTLE, 1.0);
 
-        let c_sev = dp(74.0, s);
-        let c_kind = dp(106.0, s);
-        let c_mit = dp(80.0, s);
-        let c_name = dp(230.0, s);
-        let c_det = (tw - c_sev - c_kind - c_mit - c_name - dp(16.0, s)).max(dp(160.0, s));
+        let c_sev = dp(70.0, s);
+        let c_kind = dp(100.0, s);
+        let c_mit = dp(74.0, s);
+        let c_name = dp(192.0, s);
+        let c_det = (tw - c_sev - c_kind - c_mit - c_name - dp(16.0, s)).max(dp(120.0, s));
 
         let mut hx = panel.x + dp(10.0, s);
-        for (lbl, cw) in [("Risk", c_sev), ("Artifact Type", c_kind), ("ATT&CK", c_mit), ("Artifact / Key", c_name), ("Forensic Evidence & Target", c_det)] {
+        for (lbl, cw) in [("Risk", c_sev), ("Artifact Type", c_kind), ("ATT&CK", c_mit), ("Artifact / Key", c_name), ("Forensic Evidence", c_det)] {
             c.draw_text(lbl, RectF::new(hx, hdr_r.y, cw - dp(6.0, s), hdr_h), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
             hx += cw;
         }
@@ -1969,11 +1992,11 @@ impl AppState {
 
             let art: &ArtifactEntry = &rep.artifacts[ai];
             let mut x = panel.x + dp(10.0, s);
-            let sb = RectF::new(x, y + dp(9.0, s), dp(62.0, s), dp(19.0, s));
-            c.fill_round_rect(sb, dp(9.0, s), with_alpha(art.severity.accent(), 36));
+            let sb = RectF::new(x, y + dp(9.0, s), dp(58.0, s), dp(19.0, s));
+            c.fill_round_rect(sb, dp(4.0, s), with_alpha(art.severity.accent(), 26));
             c.draw_text(art.severity.label(), sb, self.fonts.tiny, self.fonts.fmt_center_mid, art.severity.accent());
             x += c_sev;
-            c.draw_text(art.kind, RectF::new(x, y, c_kind - dp(6.0, s), row_h), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::ACCENT_CYAN);
+            c.draw_text(art.kind, RectF::new(x, y, c_kind - dp(6.0, s), row_h), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
             x += c_kind;
             c.draw_text(art.mitre, RectF::new(x, y, c_mit - dp(6.0, s), row_h), self.fonts.mono_small, self.fonts.fmt_left_mid, theme::ACCENT_INDIGO);
             x += c_mit;
@@ -1988,6 +2011,62 @@ impl AppState {
         }
         c.reset_clip();
         self.draw_scrollbar(c);
+
+        // Right-hand Deep Artifact Forensic Inspector (NEW UX flow!)
+        let sel = self.selected_art.and_then(|i| rep.artifacts.get(i)).or_else(|| rows.first().and_then(|&i| rep.artifacts.get(i))).cloned();
+        self.draw_artifact_inspector(c, side_p, sel.as_ref());
+    }
+
+    fn draw_artifact_inspector(&mut self, c: &Canvas, panel: RectF, art_opt: Option<&ArtifactEntry>) {
+        let s = self.scale;
+        let pad = dp(14.0, s);
+        c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+        c.draw_text("Artifact inspector", RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
+        let Some(art) = art_opt else { return; };
+
+        let w = panel.width - pad * 2.0;
+        let mut y = panel.y + dp(34.0, s);
+        c.draw_text(&art.name, RectF::new(panel.x + pad, y, w - dp(76.0, s), dp(22.0, s)), self.fonts.heading, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+        let mb = RectF::new(panel.right() - pad - dp(72.0, s), y + 1.0, dp(72.0, s), dp(19.0, s));
+        c.fill_round_rect(mb, dp(4.0, s), theme::BG_ELEVATED);
+        c.draw_text(art.mitre, mb, self.fonts.mono_small, self.fonts.fmt_center_mid, theme::ACCENT_INDIGO);
+        y += dp(28.0, s);
+
+        let avail_bottom = panel.bottom() - dp(52.0, s);
+        let fields: [(&str, String, f32, bool); 3] = [
+            ("Artifact category", format!("{}  •  Risk: {}", art.kind, art.severity.label()), dp(42.0, s), false),
+            ("Forensic evidence", art.detail.clone(), dp(126.0, s), false),
+            ("Target path / object", art.target.clone(), dp(84.0, s), true),
+        ];
+        for (k, v, card_h, is_mono) in fields {
+            let h = card_h.min((avail_bottom - y - dp(6.0, s)).max(0.0));
+            if h < dp(36.0, s) { break; }
+            let r = RectF::new(panel.x + pad, y, w, h);
+            c.fill_round_rect(r, dp(8.0, s), theme::BG_BASE);
+            c.stroke_round_rect(r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
+            c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(4.0, s), r.width - dp(16.0, s), dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+            c.draw_text(
+                &v,
+                RectF::new(r.x + dp(9.0, s), r.y + dp(20.0, s), r.width - dp(18.0, s), (r.height - dp(24.0, s)).max(dp(16.0, s))),
+                if is_mono { self.fonts.mono_small } else if h <= dp(44.0, s) { self.fonts.small_bold } else { self.fonts.small },
+                self.fonts.fmt_left_wrap,
+                theme::TEXT_PRIMARY,
+            );
+            y += h + dp(6.0, s);
+        }
+
+        let btn_h = dp(30.0, s);
+        let gap = dp(7.0, s);
+        let row = panel.bottom() - pad - btn_h;
+        let has_file = art.target.contains(":\\");
+        if has_file {
+            let hw = (w - gap) * 0.5;
+            self.draw_button(c, RectF::new(panel.x + pad, row, hw, btn_h), "Copy evidence", &HitAction::CopyText(format!("{} | {} | {}", art.name, art.detail, art.target), "Artifact evidence copied".into()), Some(theme::ACCENT_INDIGO));
+            self.draw_button(c, RectF::new(panel.x + pad + hw + gap, row, hw, btn_h), "Reveal target", &HitAction::RevealPath(art.target.clone()), None);
+        } else {
+            self.draw_button(c, RectF::new(panel.x + pad, row, w, btn_h), "Copy evidence", &HitAction::CopyText(format!("{} | {} | {}", art.name, art.detail, art.target), "Artifact evidence copied".into()), Some(theme::ACCENT_INDIGO));
+        }
     }
 
     // ---------- TAB 7: PE BINARY FORENSICS LAB ----------
@@ -2062,7 +2141,7 @@ impl AppState {
         c.stroke_round_rect(left_p, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
         let hdr_h = dp(32.0, s);
         c.fill_rect(RectF::new(left_p.x + 1.0, left_p.y + 1.0, left_p.width - 2.0, hdr_h), theme::BG_CHROME);
-        c.draw_text(&format!("PE SECTIONS & SHANNON ENTROPY ({} sections)", pe.sections.len()), RectF::new(left_p.x + p, left_p.y, left_p.width - p * 2.0, hdr_h), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text(&format!("PE sections & Shannon entropy ({} sections)", pe.sections.len()), RectF::new(left_p.x + p, left_p.y, left_p.width - p * 2.0, hdr_h), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         c.draw_line(left_p.x, left_p.y + hdr_h, left_p.right(), left_p.y + hdr_h, theme::BORDER_SUBTLE, 1.0);
 
         let c_sn = dp(78.0, s);
@@ -2125,7 +2204,7 @@ impl AppState {
         c.fill_round_rect(right_p, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(right_p, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
         c.fill_rect(RectF::new(right_p.x + 1.0, right_p.y + 1.0, right_p.width - 2.0, hdr_h), theme::BG_CHROME);
-        c.draw_text(&format!("SENSITIVE IMPORTS ({}) & EXTRACTED IOCs", pe.flagged_imports.len()), RectF::new(right_p.x + p, right_p.y, right_p.width - p * 2.0, hdr_h), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text(&format!("Sensitive imports ({}) & extracted IOCs", pe.flagged_imports.len()), RectF::new(right_p.x + p, right_p.y, right_p.width - p * 2.0, hdr_h), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         c.draw_line(right_p.x, right_p.y + hdr_h, right_p.right(), right_p.y + hdr_h, theme::BORDER_SUBTLE, 1.0);
 
         let mut ry = right_p.y + hdr_h + dp(8.0, s);
@@ -2147,7 +2226,7 @@ impl AppState {
 
         c.draw_line(right_p.x + p, split_y + dp(4.0, s), right_p.right() - p, split_y + dp(4.0, s), theme::BORDER_SUBTLE, 1.0);
         let mut iy = split_y + dp(10.0, s);
-        c.draw_text("STATIC STRING IOCs & YARA-LITE RULE HITS", RectF::new(right_p.x + p, iy, right_p.width - p * 2.0, dp(15.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Static string IOCs & YARA-lite hits", RectF::new(right_p.x + p, iy, right_p.width - p * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
         iy += dp(20.0, s);
 
         let mut iocs: Vec<(&str, &str, u32)> = Vec::new();
@@ -2287,7 +2366,7 @@ impl AppState {
         c.fill_round_rect(side_p, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(side_p, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
         let sp = dp(14.0, s);
-        c.draw_text("RULE / IOC HIT INSPECTOR", RectF::new(side_p.x + sp, side_p.y + dp(11.0, s), side_p.width - sp * 2.0, dp(14.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+        c.draw_text("Rule & IOC inspector", RectF::new(side_p.x + sp, side_p.y + dp(12.0, s), side_p.width - sp * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
 
         let sel = self.selected_ioc.and_then(|i| hits.get(i)).or_else(|| hits.first());
         if let Some(hit) = sel {
@@ -2334,7 +2413,7 @@ impl AppState {
         } else {
             // Display built-in rule inventory when clean
             let mut y = side_p.y + dp(34.0, s);
-            c.draw_text("ACTIVE BUILT-IN RULESET", RectF::new(side_p.x + sp, y, side_p.width - sp * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::ACCENT_EMERALD);
+            c.draw_text("Built-in ruleset", RectF::new(side_p.x + sp, y, side_p.width - sp * 2.0, dp(16.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::ACCENT_INDIGO);
             y += dp(22.0, s);
             for rule in BUILTIN_RULES {
                 if y + dp(22.0, s) > side_p.bottom() - dp(10.0, s) { break; }
@@ -2368,7 +2447,7 @@ impl AppState {
         let s = self.scale;
         if self.scroll_info.max_scroll <= 0.5 { return; }
         c.fill_round_rect(self.scroll_info.track, dp(4.0, s), theme::BG_BASE);
-        let col = if self.dragging_scroll { theme::ACCENT_INDIGO } else if self.is_hovered(&HitAction::ScrollbarTrack) { 0xFF475569 } else { 0xFF28354E };
+        let col = if self.dragging_scroll { theme::ACCENT_INDIGO } else if self.is_hovered(&HitAction::ScrollbarTrack) { theme::BORDER_STRONG } else { theme::BORDER_SUBTLE };
         c.fill_round_rect(self.scroll_info.thumb, dp(4.0, s), col);
         self.push_zone(self.scroll_info.track, HitAction::ScrollbarTrack, true, false);
     }
